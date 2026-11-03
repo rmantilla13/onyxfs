@@ -131,6 +131,13 @@ actor FakeServer: UploadTransport {
         return .init(id: "file-\(job.name)", name: job.name, folder: job.folder, size: job.size)
     }
 
+    /// Created dates set on recorded files afterwards, by file id.
+    var bornLater: [String: Date] = [:]
+    func setCreated(fileId: String, created: Date) async throws {
+        try log("created \(fileId)")
+        bornLater[fileId] = created
+    }
+
     /// The swap: the same file, new bytes, changed at t=2 s.
     func replaceContent(_ job: UploadJob, key: String) async throws -> OnyxAPI.RecordedFile {
         try log("swap \(job.replaceOf ?? "?") <- \(key)")
@@ -247,6 +254,59 @@ func settle(_ queue: UploadQueue) async {
 
     /// Over the threshold: in parts. Part 5 fails once; the retry asks the
     /// bucket what it already has and sends only what is missing.
+    /// Finder sets a copy's birth time after its last close: the job is
+    /// on its way by then, and nearly always not recorded yet.
+    @Test func aBirthTimeSetOnTheWayIsRecordedWithTheFile() async throws {
+        let dir = scratch(); defer { try? FileManager.default.removeItem(at: dir) }
+        let server = FakeServer()
+        let puts = Turnstile()
+        await server.holdPuts(puts)
+        let queue = try UploadQueue(directory: dir, transport: server, settle: 0, sleep: { _ in })
+        let job = try await queue.enqueue(from: try source(Data("x".utf8)), scope: "drive.d1", filespaceId: "d1",
+                                          folder: "Photos", name: "IMG_1.jpg", mime: "image/jpeg")
+        let born = Date(timeIntervalSince1970: 1_551_000_000)
+        #expect(await queue.setCreated(job.id, to: born))
+        await puts.openAll()
+        await settle(queue)
+        let recorded = try #require(await server.dates["/Photos/IMG_1.jpg"])
+        #expect(recorded.0 == born)
+        #expect(await server.bornLater.isEmpty, "one request, not two")
+    }
+
+    @Test func aBirthTimeSetWhileTheRecordIsOnItsWayIsSentAfterIt() async throws {
+        let dir = scratch(); defer { try? FileManager.default.removeItem(at: dir) }
+        let server = FakeServer()
+        let records = Turnstile()
+        await server.holdRecords(records)
+        let queue = try UploadQueue(directory: dir, transport: server, settle: 0, sleep: { _ in })
+        let job = try await queue.enqueue(from: try source(Data("x".utf8)), scope: "drive.d1", filespaceId: "d1",
+                                          folder: "Photos", name: "IMG_2.jpg", mime: "image/jpeg")
+        while await !server.calls.contains("record /Photos/IMG_2.jpg") { await Task.yield() }
+        let born = Date(timeIntervalSince1970: 1_551_000_000)
+        #expect(await queue.setCreated(job.id, to: born))
+        await records.openAll()
+        await settle(queue)
+        while await server.bornLater.isEmpty { await Task.yield() }
+        #expect(await server.bornLater == ["file-IMG_2.jpg": born])
+
+        // Done: the file it became is the writer's to change, not the queue's.
+        #expect(await !queue.setCreated(job.id, to: Date(timeIntervalSince1970: 1_552_000_000)))
+    }
+
+    @Test func newContentsKeepTheFilesCreatedDateWhateverIsSetOnTheWay() async throws {
+        let dir = scratch(); defer { try? FileManager.default.removeItem(at: dir) }
+        let server = FakeServer()
+        let puts = Turnstile()
+        await server.holdPuts(puts)
+        let queue = try UploadQueue(directory: dir, transport: server, settle: 0, sleep: { _ in })
+        let job = try await queue.enqueue(from: try source(Data("y".utf8)), scope: "drive.d1", filespaceId: "d1",
+                                          folder: "Photos", name: "Cut.mov", mime: "video/quicktime", replaceOf: "f9")
+        #expect(await queue.setCreated(job.id, to: Date(timeIntervalSince1970: 1_551_000_000)))
+        await puts.openAll()
+        await settle(queue)
+        #expect(await server.bornLater.isEmpty)
+    }
+
     @Test func aFilesOwnDatesAreRecordedWithIt() async throws {
         let dir = scratch(); defer { try? FileManager.default.removeItem(at: dir) }
         let server = FakeServer()

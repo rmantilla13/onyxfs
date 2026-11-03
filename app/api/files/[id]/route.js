@@ -12,7 +12,7 @@ import { previewKeysOf, dropUnusedPreviews } from '@/lib/preview-gc';
 import { driveHoldingKey } from '@/lib/drive-storage';
 import { normalizeSchema, validateMetadataPatch } from '@/lib/dam';
 import { keyFor, fileNameProblem, nfc } from '@/lib/folder-ops';
-import { ifMatchVersion } from '@/lib/file-record';
+import { ifMatchVersion, fileDate } from '@/lib/file-record';
 import { moveTrashedObject } from '@/lib/trash-move';
 import { afterResponse } from '@/lib/after-response';
 
@@ -58,7 +58,9 @@ export async function GET(req, { params }) {
 }
 
 /**
- * PATCH /api/files/[id] — rename / move / tag / note / metadata.
+ * PATCH /api/files/[id] — rename / move / tag / note / metadata, and the
+ * file's own created date (`fileCreatedAt`, epoch ms): a Mac learns a copy's
+ * only after Finder has closed it, which may be after its upload.
  *
  * Authorized per file, not merely per session. Being signed in used to be the
  * whole check here, which meant any member could rename or re-tag anything in
@@ -126,6 +128,8 @@ export async function PATCH(req, { params }) {
   // already there in the file's drive (canonicalFolder): a Mac names both
   // composed, whatever the stored spelling.
   if (typeof body.name === 'string') body.name = nfc(body.name);
+  // Only a date that could be the file's (fileDate); anything else is dropped.
+  if (body.fileCreatedAt !== undefined) body.fileCreatedAt = fileDate(body.fileCreatedAt);
   if (body.folder !== undefined && body.folder !== null) {
     const home = await driveHoldingKey(existing.storageKey);
     body.folder = await canonicalFolder(String(body.folder), home ? { tag: home.prefix, prefix: home.prefix } : {});

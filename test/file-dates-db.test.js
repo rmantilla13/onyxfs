@@ -97,6 +97,26 @@ describe('a file’s own dates, against a real database', { skip }, () => {
     assert.ok(swapped.fileModifiedAt > 0);
   });
 
+  test('a created date learned after the upload is kept; none said keeps the one there', async () => {
+    const f = await file('Late.jpg', { fileModifiedAt: SAVED });
+    const dated = await db.updateFile(f.id, { fileCreatedAt: SHOT });
+    assert.equal(dated.fileCreatedAt, SHOT);
+    assert.ok(dated.seq > f.seq, 'and the feed carries it');
+    const renamed = await db.updateFile(f.id, { name: 'Late 2.jpg', fileCreatedAt: null });
+    assert.equal(renamed.fileCreatedAt, SHOT);
+  });
+
+  test('a row recorded with Finder’s in-progress marker reads as having no created date', async () => {
+    const cursor = await db.currentChangeCursor();
+    const f = await file('Busy.jpg', { fileModifiedAt: SAVED });
+    await db.sql`UPDATE files SET file_created_at = 443779200000, seq = nextval('files_change_seq') WHERE id = ${f.id}`;
+    assert.equal((await db.getFileById(f.id)).fileCreatedAt, null);
+    const { files } = await db.listFilesForUser({ folder: T, sort: 'name' }, ADMIN);
+    assert.equal(files.find((x) => x.id === f.id).fileCreatedAt, null, 'nor in the listing');
+    const feed = await db.listFileChanges({ cursor, principal: ADMIN });
+    assert.equal(feed.changed.find((x) => x.id === f.id).fileCreatedAt, null, 'nor in the change feed');
+  });
+
   test('a rename or move is no change to the file’s own dates', async () => {
     const f = await file('Still.mov', { fileCreatedAt: SHOT, fileModifiedAt: SAVED });
     const renamed = await db.updateFile(f.id, { name: 'Still 2.mov', folder: `${T}/Moved` });

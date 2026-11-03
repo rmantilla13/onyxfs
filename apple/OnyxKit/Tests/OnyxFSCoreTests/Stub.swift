@@ -339,6 +339,9 @@ final class Stub: @unchecked Sendable {
                 return true
             }
             if removed { request.respond(json: ["ok": true]) } else { request.notFound() }
+        case ("POST", "/fs/v1/dates"):
+            guard writable(request), (try? JSONDecoder().decode(DatesRequest.self, from: body)) != nil else { return }
+            request.respond(json: ["ok": true])
         default:
             request.respond(400, json: ErrorReply(error: "No such endpoint."))
         }

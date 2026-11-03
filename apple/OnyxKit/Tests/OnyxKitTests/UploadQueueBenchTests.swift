@@ -16,6 +16,7 @@ struct InstantTransport: UploadTransport {
     func record(_ job: UploadJob, key: String, publicUrl: String?) async throws -> OnyxAPI.RecordedFile {
         .init(id: "file-\(job.id)", name: job.name, folder: job.folder, size: job.size)
     }
+    func setCreated(fileId: String, created: Date) async throws {}
     func replaceContent(_ job: UploadJob, key: String) async throws -> OnyxAPI.RecordedFile {
         .init(id: job.replaceOf ?? "?", name: job.name, folder: job.folder, size: job.size)
     }

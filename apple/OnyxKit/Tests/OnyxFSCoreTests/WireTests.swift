@@ -12,6 +12,10 @@ struct WireTests {
         // From an app that predates it: none, and the engine shows mtime for both.
         let without = try JSONDecoder().decode(FSEntry.self, from: Data(#"{"name":"a","type":"file","mtime":20}"#.utf8))
         #expect(without.created == nil && ClientBridge.entry(without).created == nil)
+        // Finder's busy marker, which 0.5.27 recorded as files' created date:
+        // none, or every such file would look busy in Finder.
+        let busy = try JSONDecoder().decode(FSEntry.self, from: Data(#"{"name":"a","type":"file","mtime":20,"btime":443779200}"#.utf8))
+        #expect(busy.created == nil)
     }
 
     @Test func aMountURLGivesItsPartsWithoutSpendingTheTicket() throws {

@@ -61,6 +61,8 @@ public protocol UploadTransport: Sendable {
     func record(_ job: UploadJob, key: String, publicUrl: String?) async throws -> OnyxAPI.RecordedFile
     /// The bytes at `key` become the contents of `job.replaceOf`.
     func replaceContent(_ job: UploadJob, key: String) async throws -> OnyxAPI.RecordedFile
+    /// A recorded file's own created date, set after it was recorded.
+    func setCreated(fileId: String, created: Date) async throws
     /// PUT `length` bytes of `file` from `offset` to a presigned URL.
     func put(_ file: URL, offset: Int64, length: Int64, to url: URL, contentType: String?,
              progress: @escaping @Sendable (Int64) -> Void) async throws
@@ -385,6 +387,20 @@ public actor UploadQueue {
         pump()
     }
 
+    /// Its birth time, set after it was handed over (Finder sets a copy's
+    /// once it has closed it): recorded with it, which nearly always it has
+    /// not been yet. False when it has finished: the file it became is the
+    /// server's to change (DriveWriter.setCreated).
+    public func setCreated(_ id: UUID, to date: Date) -> Bool {
+        guard var job = jobs[id] else { return false }
+        // Its record on its way meanwhile, `run` sends this after it.
+        if job.fileCreatedAt != date {
+            job.fileCreatedAt = date
+            update(job)
+        }
+        return true
+    }
+
     /// Deleted in Finder before it finished: it never arrives.
     public func cancel(_ id: UUID) {
         running.removeValue(forKey: id)?.task.cancel()
@@ -523,7 +539,7 @@ public actor UploadQueue {
             job.attempts += 1
             update(job)
             do {
-                let file = try await upload(id, token: token)
+                let (file, recordedCreated, new) = try await upload(id, token: token)
                 guard running[id]?.token == token, var done = jobs[id] else { return }
                 // Its bytes are all up: a last progress report still on its way
                 // would land after the job has gone, and be dropped.
@@ -536,6 +552,10 @@ public actor UploadQueue {
                 retained[id] = done.staged
                 remove(id)
                 onChange?(done)
+                // A birth time set while its record was on its way.
+                if new, let file, let created = done.fileCreatedAt, created != recordedCreated {
+                    try? await transport.setCreated(fileId: file.id, created: created)
+                }
                 return
             } catch is CancellationError {
                 return
@@ -580,7 +600,9 @@ public actor UploadQueue {
     /// The bytes to storage, if they are not there yet; then recorded as a
     /// file, or swapped in as `replaceOf`'s new contents. Nil: recorded, but
     /// by an attempt whose answer was lost — the mirror knows its id.
-    private func upload(_ id: UUID, token: UUID) async throws -> OnyxAPI.RecordedFile? {
+    /// `created`: the date a `new` file was recorded with (new contents
+    /// keep the file's).
+    private func upload(_ id: UUID, token: UUID) async throws -> (file: OnyxAPI.RecordedFile?, created: Date?, new: Bool) {
         guard let first = jobs[id] else { throw CancellationError() }
         if first.uploadedKey == nil {
             let (key, url) = try await send(first)
@@ -616,14 +638,14 @@ public actor UploadQueue {
         }
         guard let key = job.uploadedKey else { throw CancellationError() }
         if job.replaceOf != nil {
-            return try await transport.replaceContent(job, key: key)
+            return (try await transport.replaceContent(job, key: key), nil, false)
         }
         do {
-            return try await transport.record(job, key: key, publicUrl: job.uploadedUrl)
+            return (try await transport.record(job, key: key, publicUrl: job.uploadedUrl), job.fileCreatedAt, true)
         } catch let refusal as OnyxAPI.Refusal where refusal.status == 409 && refusal.code == nil {
             // "That stored object already belongs to a file": this key's own,
             // recorded by the attempt before, whose answer never came back.
-            return nil
+            return (nil, job.fileCreatedAt, true)
         }
     }
 

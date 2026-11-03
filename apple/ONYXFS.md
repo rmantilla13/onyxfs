@@ -397,7 +397,9 @@ All require the session bearer; all 403 with `{error}` when the volume is
 read-only or the server refuses.
 
 8. `PUT /fs/v1/file?path=/a/b.mov` — body: the whole file's bytes, streamed
-   (Content-Length known). Headers: `X-Onyx-Mtime: <unix seconds>` (optional).
+   (Content-Length known). Headers: `X-Onyx-Mtime: <unix seconds>` and
+   `X-Onyx-Btime: <unix seconds>`, the birth time (both optional; Finder's
+   in-progress marker, below, is dropped).
    The app writes the body to its own staging area, then answers **at once**
    with `{ "entry": Entry, "generation": n }` — the entry has `pending: true`
    until the upload finishes — and uploads in the background (single PUT or
@@ -416,6 +418,12 @@ read-only or the server refuses.
 11. `DELETE /fs/v1/item?path=/a/x` → `{ "ok": true }`. A file → the web's trash
     (the server's trash flag decides, as on the web). A folder → deleted with
     its contents the way the web's folder delete does.
+12. `POST /fs/v1/dates` — `{ "path": "/a/x", "btime": <unix seconds> }` →
+    `{ "ok": true }`: a birth time set after the file was written, which is
+    when Finder sets a copy's (below). Recorded with the upload while it is
+    on its way (nearly always), else the server's file is told (`PATCH
+    /api/files/[id]` `fileCreatedAt`). New contents for a file already there
+    keep its created date, as their upload does. A folder's is not kept.
 
 Entry gains `"pending": bool` (bytes still uploading from this Mac). Entries
 never carry `.DS_Store`, `._*`, `.Trashes`, `.Spotlight-V100`, `.fseventsd`,
@@ -735,6 +743,23 @@ time a call from the disk to the app had waited out the extension's 30 s.
   (URLSession's default) still fails the change: the app does not ask
   again, as a rename or delete asked again after a lost answer could not
   tell it had already been made.
+
+### A copy's birth time
+Finder copying into a file sets its birth time to 1984-01-24 08:00:00 UTC
+(Unix 443779200, `BirthTime.busy`) while it writes — Finder's "in use"
+marker — and to the original's only after the last close. Seen on
+2026-11-03, logging `X-Onyx-Btime` in a stand-in bridge: 0.5.27 sent the
+marker with the bytes as the file's created date, so the web showed every
+file copied over an existing one ("Replace") as made in January 1984, sorted
+it oldest, and every Mac mounting the drive read the marker back. The real
+date, set after the close, went nowhere in any copy.
+
+Now the disk shows the marker to Finder and never sends it (the engine, the
+client, the bridge and the server's `fileDate` each drop it); the birth time
+set after the close follows the bytes (`DriveEngine.send`, then
+`/fs/v1/dates`). Rows recorded with the marker read as having no created
+date (`shapeFile`), so the web shows when they were added. Their column
+still holds it, and the listing's created sort still puts them in 1984.
 
 ### Where it lives
 - App: `OnyxKit/FS/` (FSBridge, FSResponder, MirrorFSSource),

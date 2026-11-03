@@ -35,6 +35,7 @@ private actor FakeRoutes: DriveWriteAPI {
         try log("update \(id) name=\(name ?? "-") folder=\(folder ?? "-")")
     }
     func deleteFile(id: String) async throws { try log("delete \(id)") }
+    func setFileCreated(id: String, created: Date) async throws { try log("born \(id) \(Int(created.timeIntervalSince1970))") }
     func createFolder(path: String, filespaceId: String?) async throws { try log("mkdir \(path)") }
     func moveFolder(from: String, to: String, filespaceId: String?) async throws { try log("mvdir \(from) -> \(to)") }
     func deleteFolder(path: String, filespaceId: String?) async throws { try log("rmdir \(path)") }
@@ -46,6 +47,42 @@ private func writer(_ tree: FakeTree, _ routes: FakeRoutes, _ server: FakeServer
 }
 
 @Suite struct DriveWriterTests {
+    /// Finder sets a copy's birth time after its last close: recorded with
+    /// the upload while it is on its way, sent to the file once it is not,
+    /// and never to a file whose new contents these are.
+    @Test func aBirthTimeSetAfterTheWriteReachesTheServerOnce() async throws {
+        let tree = FakeTree(), routes = FakeRoutes(), server = FakeServer()
+        let puts = Turnstile()
+        await server.holdPuts(puts)
+        let (drive, queue) = try writer(tree, routes, server)
+        let born = Date(timeIntervalSince1970: 1_551_000_000)
+
+        let entry = try await drive.putFile(path: "/Photos/IMG_1.jpg", from: try source(Data("jpeg".utf8)))
+        try await drive.setCreated(path: "/Photos/IMG_1.jpg", to: born)
+        #expect(await drive.pending(at: "/Photos/IMG_1.jpg")?.created == born, "listed with it")
+        #expect(await queue.job(entry.job)?.fileCreatedAt == born)
+        await puts.openAll()
+        await settle(queue)
+        let recorded = try #require(await server.dates["/Photos/IMG_1.jpg"])
+        #expect(recorded.0 == born, "recorded with the file")
+
+        // Arrived, and still listed as pending until the mirror has it.
+        let later = Date(timeIntervalSince1970: 1_552_000_000)
+        try await drive.setCreated(path: "/Photos/IMG_1.jpg", to: later)
+        #expect(await routes.calls == ["born file-IMG_1.jpg 1552000000"])
+
+        // A file the server has.
+        await tree.set("/Photos/Old.jpg", .file(id: "f7"))
+        try await drive.setCreated(path: "/Photos/Old.jpg", to: born)
+        #expect(await routes.calls.last == "born f7 1551000000")
+
+        // New contents for it keep its created date.
+        _ = try await drive.putFile(path: "/Photos/Old.jpg", from: try source(Data("new".utf8)))
+        try await drive.setCreated(path: "/Photos/Old.jpg", to: later)
+        #expect(await routes.calls.count == 2)
+        await settle(queue)
+    }
+
     @Test func aCopiedFileIsListedAtOnceAndLeavesPendingOnceTheMirrorHasIt() async throws {
         let tree = FakeTree(), routes = FakeRoutes(), server = FakeServer()
         await server.setFailure("presign", URLError(.notConnectedToInternet)) // hold it pending a moment

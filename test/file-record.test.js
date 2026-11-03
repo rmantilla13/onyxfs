@@ -112,6 +112,13 @@ describe('the file’s own dates', () => {
     }
   });
 
+  test('Finder’s in-progress marker (1984-01-24 08:00 UTC) is no date', () => {
+    assert.equal(fileDate(443779200000, NOW), null);
+    assert.equal(fileDate('443779200000', NOW), null);
+    assert.equal(fileDate(443779200001, NOW), 443779200001, 'only the marker itself');
+    assert.equal(parseFileRecord({ ...base, fileCreatedAt: 443779200000 }).record.fileCreatedAt, null);
+  });
+
   test('a record carries them, and a bad one leaves the upload as it was', () => {
     const { record } = parseFileRecord({ ...base, fileCreatedAt: 1725530400000, fileModifiedAt: '1727337600000' });
     assert.equal(record.fileCreatedAt, 1725530400000);

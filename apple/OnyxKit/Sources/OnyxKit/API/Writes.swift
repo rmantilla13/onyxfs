@@ -202,6 +202,13 @@ extension OnyxAPI {
         return try decode(FileAnswer.self, from: try await coded(fileURL(fileId, "content"), json: body)).file
     }
 
+    /// The file's own created date, set after it was recorded: Finder sets
+    /// a copy's birth time once it has closed the file, which may be after
+    /// the upload has finished.
+    public func setFileCreated(id: String, created: Date) async throws {
+        _ = try await request(fileURL(id), method: "PATCH", json: ["fileCreatedAt": Self.millis(created)])
+    }
+
     private struct FileAnswer: Decodable { let file: RecordedFile }
 
     /// Epoch milliseconds, as the API counts time.

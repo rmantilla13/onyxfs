@@ -413,6 +413,10 @@ actor Server: FSWriteTarget {
         await publish()
     }
 
+    func setCreated(path: String, created: Date) async throws {
+        calls.append("born \(path)")
+    }
+
     func remove(path: String) async throws {
         calls.append("remove \(path)")
         guard let gone = file(at: path) else { throw DriveWriter.Failure.posix(ENOENT, nil) }

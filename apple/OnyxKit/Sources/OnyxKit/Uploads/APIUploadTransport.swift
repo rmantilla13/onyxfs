@@ -69,6 +69,10 @@ public struct APIUploadTransport: UploadTransport {
                                  created: job.fileCreatedAt, modified: job.fileModifiedAt, videoCodec: job.videoCodec)
     }
 
+    public func setCreated(fileId: String, created: Date) async throws {
+        try await api.setFileCreated(id: fileId, created: created)
+    }
+
     public func replaceContent(_ job: UploadJob, key: String) async throws -> OnyxAPI.RecordedFile {
         guard let file = job.replaceOf else { throw OnyxError.decoding("not a replacement") }
         return try await api.replaceContent(fileId: file, key: key, mime: job.mime, modified: job.fileModifiedAt)

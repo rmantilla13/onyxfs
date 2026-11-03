@@ -546,6 +546,21 @@ describe('the Mac’s writes', () => {
     assert.equal(globalThis.__mw.audit.at(-1).actor, BOSS);
   });
 
+  test('a created date Finder sets after the upload reaches the file; its in-progress marker does not', async () => {
+    const f = await upload(mac(ED));
+    const who = mac(ED);
+    const seq0 = row(f.id).seq;
+    const born = Date.parse('2019-02-24T10:00:00Z');
+    const dated = await patchFile(who, f.id, { fileCreatedAt: born });
+    assert.equal(dated.status, 200);
+    assert.equal(row(f.id).fileCreatedAt, born);
+    assert.ok(row(f.id).seq > seq0, 'and it reaches devices');
+    const busy = await patchFile(who, f.id, { fileCreatedAt: 443779200000 });
+    assert.equal(busy.status, 200);
+    assert.equal(row(f.id).fileCreatedAt, born, 'Finder’s 1984 marker changes nothing');
+    assert.equal((await patchFile(mac(DV), f.id, { fileCreatedAt: 1 })).status, 403, 'a viewer’s token cannot');
+  });
+
   test('with the trash off, a token’s delete is permanent, as the web’s is', async () => {
     globalThis.__mw.settings.set('features.flags', { trash: false });
     const f = await upload(mac(ED));

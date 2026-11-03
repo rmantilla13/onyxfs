@@ -306,14 +306,28 @@ public actor DriveEngine {
         return Self.public(node)
     }
 
-    /// Finder sets a copy's birth time to its original's: kept, and sent
-    /// with the bytes as the file's own created date.
+    /// Finder sets a copy's birth time to its original's: kept, and sent as
+    /// the file's own created date — with the bytes when it comes before the
+    /// last close, after them when it comes after (as it does from Finder,
+    /// which marks the file busy until then: BirthTime.busy, shown here and
+    /// never sent).
     public func setCreated(_ id: UInt64, to date: Date) async throws -> VolumeNode {
         guard var node = nodes[id] else { throw VolumeError.posix(ESTALE) }
+        let was = node.created
         node.created = date
         nodes[id] = node
-        if !node.localOnly, writing[id] != nil { writing[id]?.created = date }
-        return Self.public(node)
+        guard !node.localOnly, !node.isDirectory, node.setAsideFrom == nil else { return Self.public(node) }
+        let sendable = !BirthTime.isBusy(date)
+        if writing[id] != nil {
+            // Being written, or on its way (send tells the bridge of a
+            // date that came meanwhile).
+            writing[id]?.created = sendable ? date : nil
+        } else if sendable, date != was, !node.unsent, !readOnly, !node.readOnly {
+            // A date is worth less than the copy it came with: not had, it
+            // fails nothing.
+            try? await bridge.setCreated(node.path, to: date)
+        }
+        return Self.public(nodes[id] ?? node)
     }
 
     public func setModified(_ id: UInt64, to date: Date) async throws -> VolumeNode {
@@ -374,10 +388,21 @@ public actor DriveEngine {
         // it been sent there (DriveWriter); the rename left that file on the
         // server. Moved again meanwhile, it follows again: until it has
         // caught up it is still unsent, and moves only here.
-        while sending.unsent, let moved = nodes[id], moved.path != landed {
-            changes += changing([(moved.parent, moved.name)])
-            _ = try await wrap { try await self.bridge.rename(landed, to: moved.path, replace: true) }
-            landed = moved.path
+        //
+        // A birth time set while it was on its way — Finder sets the copy's
+        // just after the last close — follows too, to where it is then.
+        var told = state.created
+        while true {
+            if sending.unsent, let moved = nodes[id], moved.path != landed {
+                changes += changing([(moved.parent, moved.name)])
+                _ = try await wrap { try await self.bridge.rename(landed, to: moved.path, replace: true) }
+                landed = moved.path
+            } else if let created = writing[id]?.created, created != told {
+                told = created
+                try? await bridge.setCreated(landed, to: created)
+            } else {
+                break
+            }
         }
         // The tree has it as it is now, and only what the server said is
         // taken from the answer: written back whole, the node went back to
@@ -600,7 +625,8 @@ public actor DriveEngine {
                 made.children = made.children ?? [:]
                 made.listedAt = now()
             } else {
-                writing[made.id] = Writing(dirty: true, modified: item.modified, created: item.created)
+                writing[made.id] = Writing(dirty: true, modified: item.modified,
+                                           created: BirthTime.isBusy(item.created) ? nil : item.created)
                 sending.append(made.id)
             }
             nodes[made.id] = made

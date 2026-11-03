@@ -581,6 +581,7 @@ private struct RenamingRoutes: DriveWriteAPI {
         if let name { renamed(id, name) }
     }
     func deleteFile(id: String) async throws {}
+    func setFileCreated(id: String, created: Date) async throws {}
     func createFolder(path: String, filespaceId: String?) async throws {}
     func moveFolder(from: String, to: String, filespaceId: String?) async throws {}
     func deleteFolder(path: String, filespaceId: String?) async throws {}

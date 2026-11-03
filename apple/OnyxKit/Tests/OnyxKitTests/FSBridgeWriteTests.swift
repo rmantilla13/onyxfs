@@ -36,6 +36,11 @@ extension FSBridgeTests {
                               overlay: FSOverlay(nodes: nodes))
         }
 
+        func setCreated(path: String, created: Date) async throws {
+            try check()
+            calls.append("born \(path) \(Int(created.timeIntervalSince1970))")
+        }
+
         func makeFolder(path: String) async throws {
             try check()
             calls.append("mkdir \(path)")
@@ -113,6 +118,21 @@ extension FSBridgeTests {
                                    mtime: 1_551_530_000, btime: 1_551_000_000)
         #expect(r.status == 200)
         #expect(await writer.calls == ["write /Campaigns/old cut.mov 3 1551530000 born 1551000000"])
+    }
+
+    /// Finder's in-progress marker (1984-01-24) from a 0.5.27 extension is
+    /// no birth time; a birth time set after the write comes on its own.
+    @Test func finderBusyBirthTimeIsDroppedAndALateOneGoesToTheWriter() async throws {
+        let (rig, writer) = try await writeRig()
+        defer { rig.remove() }
+        let (r, _) = try await put(rig, "/Campaigns/IMG_1.jpg", Data(repeating: 1, count: 3),
+                                   mtime: 1_551_530_000, btime: 443_779_200)
+        #expect(r.status == 200)
+        let dated = try await post(rig, "dates", ["path": "/Campaigns/IMG_1.jpg", "btime": 1_551_000_000.0])
+        #expect(dated.status == 200)
+        let busy = try await post(rig, "dates", ["path": "/Campaigns/IMG_1.jpg", "btime": 443_779_200.0])
+        #expect(busy.status == 400)
+        #expect(await writer.calls == ["write /Campaigns/IMG_1.jpg 3 1551530000", "born /Campaigns/IMG_1.jpg 1551000000"])
     }
 
     @Test func foldersRenamesAndDeletesGoToTheWriter() async throws {

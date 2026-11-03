@@ -220,6 +220,26 @@ struct FSBridgeClientTests {
         #expect(stub.requests("/fs/v1/file").last?.headers["X-Onyx-Mtime"] == nil)
     }
 
+    @Test func finderBusyBirthTimeIsNeverSentAndALateOneIs() async throws {
+        let stub = Stub()
+        let folder = try temporaryFolder()
+        defer { removeFolder(folder) }
+        let upload = folder.appendingPathComponent("upload.bin")
+        try Data("photo".utf8).write(to: upload)
+        let client = try await stub.connect()
+
+        _ = try await client.putFile(path: "/IMG_1.jpg", from: upload, btime: BirthTime.busy)
+        #expect(stub.requests("/fs/v1/file").last?.headers["X-Onyx-Btime"] == nil, "the busy marker stays here")
+        try await client.setCreated(path: "/IMG_1.jpg", btime: BirthTime.busy)
+        #expect(stub.requests("/fs/v1/dates").isEmpty)
+
+        try await client.setCreated(path: "/IMG_1.jpg", btime: Date(timeIntervalSince1970: 1_700_000_000.5))
+        let dates = try #require(stub.requests("/fs/v1/dates").first)
+        #expect(dates.method == "POST")
+        let asked = try JSONDecoder().decode(DatesRequest.self, from: dates.body)
+        #expect(asked.path == "/IMG_1.jpg" && asked.btime == 1_700_000_000.5)
+    }
+
     @Test func mkdirRenameAndDelete() async throws {
         let stub = Stub()
         stub.addFolder("/Shots")

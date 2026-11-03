@@ -43,6 +43,10 @@ public final class ClientBridge: EngineBridge {
         try await mapped { try await self.client.delete(path: path) }
     }
 
+    public func setCreated(_ path: String, to date: Date) async throws {
+        try await mapped { try await self.client.setCreated(path: path, btime: date) }
+    }
+
     public func changes(since generation: UInt64) async throws -> BridgeChanges {
         let news = try await mapped { try await self.client.changes(since: generation) }
         return BridgeChanges(generation: news.generation, paths: news.paths, all: news.all)
