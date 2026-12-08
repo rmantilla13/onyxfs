@@ -429,11 +429,15 @@ public final class FSBridgeClient: Sendable {
         }
     }
 
+    /// The errnos an answer may name for itself: the ones its status cannot.
+    static let namedErrnos: Set<Int32> = [ENOTEMPTY, ENOTDIR, EISDIR, ENOSPC, ENAMETOOLONG]
+
     static func check(_ response: HTTPURLResponse, _ body: Data) throws {
         let status = response.statusCode
         if (200..<300).contains(status) { return }
-        let message = (try? JSONDecoder().decode(ErrorReply.self, from: body).error)
-            ?? "The Onyx app answered \(status)."
+        let reply = try? JSONDecoder().decode(ErrorReply.self, from: body)
+        let message = reply?.error ?? "The Onyx app answered \(status)."
+        if let code = reply?.errno, Self.namedErrnos.contains(code) { throw FSBridgeError.refused(code, message) }
         switch status {
         case 400: throw FSBridgeError.invalid(message)
         case 401: throw FSBridgeError.disconnected

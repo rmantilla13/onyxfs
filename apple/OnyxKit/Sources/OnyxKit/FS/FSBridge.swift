@@ -17,6 +17,9 @@ public final class FSBridge: @unchecked Sendable {
     /// account may change.
     private var writers: [String: any FSWriteTarget] = [:]
     /// `changes` long-polls under way, by session, and in all.
+    /// Each drive's read-only flag as last asked (`readOnly(_:_:)`), so an
+    /// upload to one that is refuses before its bytes are taken in.
+    private var readOnlyScopes: [String: Bool] = [:]
     private var polls: [String: Int] = [:]
     private var pollCount = 0
     /// Told what each disk moved, as its extension reports it.
@@ -89,6 +92,7 @@ public final class FSBridge: @unchecked Sendable {
         lock.withLock {
             _ = responders.removeValue(forKey: scope)
             _ = writers.removeValue(forKey: scope)
+            _ = readOnlyScopes.removeValue(forKey: scope)
         }
     }
 
@@ -98,6 +102,7 @@ public final class FSBridge: @unchecked Sendable {
         lock.withLock {
             responders = [:]
             writers = [:]
+            readOnlyScopes = [:]
         }
     }
 
@@ -135,16 +140,78 @@ public final class FSBridge: @unchecked Sendable {
         case acceptFile(maxBytes: Int64)
         /// No session: answer `unauthorized` and close, waiting for no body.
         case refuse
+        /// Refused before the body: answer `rejection(status:message:errno:)`
+        /// and close, reading none of it.
+        case reject(status: Int, message: String, errno: Int32?)
     }
 
     /// What the socket layer does once a request's headers are in: whoever
     /// has no session gets no body waited for or held. `respond` checks
     /// again, as for any caller.
-    public func admit(method: String, target: String, authorization: String?) -> Admission {
+    ///
+    /// An upload is refused here, before a byte of it is written to this
+    /// Mac's disk, when it could never be taken: a drive known to be view-only,
+    /// a path the write would refuse, or more than this Mac has room for.
+    /// `respond` checks all of it again once the body is in.
+    public func admit(method: String, target: String, authorization: String?, contentLength: Int64? = nil,
+                      freeBytes: () -> Int64? = FSBridge.spoolFreeBytes) -> Admission {
         if method == "POST", Self.route(target) == "session" { return .accept(maxBody: Self.maxExchangeBody) }
-        guard sessions.session(for: authorization) != nil else { return .refuse }
-        if method == "PUT", Self.route(target) == "file" { return .acceptFile(maxBytes: Self.maxFileBody) }
-        return .accept(maxBody: Self.maxRequestBody)
+        guard let session = sessions.session(for: authorization) else { return .refuse }
+        guard method == "PUT", Self.route(target) == "file" else { return .accept(maxBody: Self.maxRequestBody) }
+        if writer(for: session.scope) == nil || lock.withLock({ readOnlyScopes[session.scope] }) == true {
+            return .reject(status: 403, message: Self.viewOnlyMessage, errno: nil)
+        }
+        if let problem = Self.query(target).flatMap({ $0["path"] }).map(Self.pathProblem) ?? "PUT /fs/v1/file needs ?path=." {
+            return .reject(status: 400, message: problem, errno: nil)
+        }
+        if let length = contentLength, let free = freeBytes(), length > free - Self.spoolSpare {
+            return .reject(status: 507, message: "This Mac has no room left for the copy.", errno: ENOSPC)
+        }
+        return .acceptFile(maxBytes: Self.maxFileBody)
+    }
+
+    /// What is kept free on the disk uploads are spooled to.
+    static let spoolSpare: Int64 = 1 << 30
+
+    /// Room on the disk DAVServer spools uploads to (the temporary folder's).
+    public static func spoolFreeBytes() -> Int64? {
+        let values = try? FileManager.default.temporaryDirectory
+            .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return values?.volumeAvailableCapacityForImportantUsage
+    }
+
+    /// The answer to `.reject`, Content-Length set.
+    public static func rejection(status: Int, message: String, errno: Int32?) -> DAVResponse {
+        finished(FSResponder.error(status, message, errno: errno), method: "PUT")
+    }
+
+    static let viewOnlyMessage = "You can view this drive but not change it. Ask one of its owners for editor access."
+    static var viewOnly: DAVResponse { FSResponder.error(403, viewOnlyMessage) }
+
+    /// Why a path a write names can never be taken, or nil when it can: the
+    /// same rules a read path is held to (FSResponder.mountedPath) — so
+    /// "Collections/x" or "//Collections/x" is not a way past the
+    /// Collections lock — names no file system allows, and macOS's own files,
+    /// which stay on the Mac that made them.
+    static func pathProblem(_ raw: String) -> String? {
+        guard let path = FSResponder.mountedPath(raw), !path.isEmpty else {
+            return "That is not a path in this drive: absolute, with no empty, “.” or “..” parts."
+        }
+        if path.split(separator: "/").contains(where: { $0.utf8.count > 255 }) { return "That name is too long." }
+        if FSNames.isLocalOnly(path: path) { return "macOS's own files stay on this Mac: they are not sent to the drive." }
+        return nil
+    }
+
+    /// Whether the drive is view-only for this account, as asked now; noted
+    /// for `admit`.
+    private func readOnly(_ scope: String, _ responder: FSResponder) async -> Bool {
+        let readOnly = await responder.source.volumeInfo().readOnly
+        note(scope, readOnly: readOnly)
+        return readOnly
+    }
+
+    private func note(_ scope: String, readOnly: Bool) {
+        lock.withLock { readOnlyScopes[scope] = readOnly }
     }
 
     public static var unauthorized: DAVResponse {
@@ -184,7 +251,7 @@ public final class FSBridge: @unchecked Sendable {
         }
         if route == "session" { return Self.notAllowed("POST") }
         if route == "activity" { return activity(request, session: session) }
-        if route == "unzip" { return unzipFailed(request, session: session) }
+        if route == "unzip" { return await unzipFailed(request, session: session) }
         if Self.writeRoutes.contains(route) { return await write(route, request, session: session) }
         guard request.method == "GET" || request.method == "HEAD" else { return Self.notAllowed("GET, HEAD") }
         guard let query = Self.query(request.target) else { return FSResponder.error(400, "The query is not valid.") }
@@ -197,7 +264,9 @@ public final class FSBridge: @unchecked Sendable {
         case "stat": return await responder.stat(path: query["path"])
         case "source": return await responder.source(id: query["id"])
         case "data": return await responder.data(id: query["id"], range: request.headers["range"])
-        case "volume": return await responder.volume()
+        case "volume":
+            let scope = session.scope
+            return await responder.volume { info in self.note(scope, readOnly: info.readOnly) }
         case "icon": return await responder.icon()
         default: // "changes"
             guard beginPoll(session) else {
@@ -242,11 +311,15 @@ public final class FSBridge: @unchecked Sendable {
         default: "POST"
         }
         guard request.method == allowed else { return Self.notAllowed(allowed) }
-        guard let writer = writer(for: session.scope), await !responder.source.volumeInfo().readOnly else {
-            return FSResponder.error(403, "You can view this drive but not change it. Ask one of its owners for editor access.")
-        }
+        guard let writer = writer(for: session.scope), await !readOnly(session.scope, responder) else { return Self.viewOnly }
         guard let query = Self.query(request.target) else { return FSResponder.error(400, "The query is not valid.") }
         let body = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any] ?? [:]
+        // Every path is held to the rules before anything is tried — and
+        // before the Collections lock, which only knows paths that parse.
+        let named = [query["path"], body["path"] as? String, body["from"] as? String, body["to"] as? String]
+        if let problem = named.compactMap({ $0 }).lazy.compactMap(Self.pathProblem).first {
+            return FSResponder.error(400, problem)
+        }
         // The Collections folder shows the drive's own files again: a write
         // there would make real folders, or move or delete the real file. The
         // extension refuses it already; this answers an older one, or anyone.
@@ -294,10 +367,17 @@ public final class FSBridge: @unchecked Sendable {
             case ENOENT: (404, "There is no such file or folder.")
             case EEXIST: (409, "Something by that name is already there.")
             case EDQUOT: (413, "There is no room for this in the drive.")
-            case EISDIR, EINVAL: (400, "That is not a name a file can have here.")
+            case EINVAL, ENAMETOOLONG: (400, "That is not a name a file can have here.")
+            case ENOTEMPTY: (409, "The folder is not empty.")
+            case ENOTDIR: (409, "That is a file, not a folder.")
+            case EISDIR: (409, "That is a folder, not a file.")
+            case ENOSPC: (507, "This Mac has no room left for the copy.")
             default: (500, "The change could not be made.")
             }
-            return FSResponder.error(status, message ?? fallback)
+            // What the status cannot say goes with it, so Finder reports it
+            // as it is rather than as an I/O error (FSBridgeClient.namedErrnos).
+            let named: Set<Int32> = [ENOTEMPTY, ENOTDIR, EISDIR, ENOSPC, ENAMETOOLONG]
+            return FSResponder.error(status, message ?? fallback, errno: named.contains(code) ? code : nil)
         } catch {
             return FSResponder.error(500, error.localizedDescription)
         }
@@ -323,12 +403,15 @@ public final class FSBridge: @unchecked Sendable {
     /// zip from the internet in the session's own drive (FSUnzipFailure).
     /// Tells the handler, which unzips it; the answer carries nothing. Only
     /// a disk this account may write to asks: a view-only disk's would fail.
-    private func unzipFailed(_ request: DAVRequest, session: FSSessions.Session) -> DAVResponse {
+    private func unzipFailed(_ request: DAVRequest, session: FSSessions.Session) async -> DAVResponse {
         guard request.method == "POST" else { return Self.notAllowed("POST") }
         guard let failure = try? JSONDecoder().decode(FSUnzipFailure.self, from: request.body), failure.isPlausible else {
             return FSResponder.error(400, "The body must name a folder in the drive, and the zips, names and placeholders in it.")
         }
-        guard writer(for: session.scope) != nil else { return FSResponder.error(403, "This drive can only be viewed.") }
+        guard writer(for: session.scope) != nil, let responder = responder(for: session.scope),
+              await !readOnly(session.scope, responder) else {
+            return FSResponder.error(403, "This drive can only be viewed.")
+        }
         let handler = lock.withLock { unzipHandler }
         handler?(session.scope, failure)
         return FSResponder.json(200, ["ok": true])
@@ -350,6 +433,7 @@ public final class FSBridge: @unchecked Sendable {
             sessions.revoke(key)
             return FSResponder.error(401, "This drive is no longer mounted.")
         }
+        _ = await readOnly(scope, responder)
         return await responder.sessionAnswer(key: key)
     }
 

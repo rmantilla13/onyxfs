@@ -36,6 +36,9 @@ public enum FSBridgeError: Error, Sendable, Hashable {
     case stale
     /// The mount's resource URL is not an onyxfs v1 URL.
     case invalidResource(String)
+    /// The app's refusal, with the errno it named (ErrorReply.errno): a
+    /// folder not empty, a file where a folder was meant, no room on this Mac.
+    case refused(Int32, String)
 
     /// The errno a file system reports for this.
     public var posixCode: POSIXErrorCode {
@@ -50,6 +53,7 @@ public enum FSBridgeError: Error, Sendable, Hashable {
         case let .network(code): return code == .timedOut ? .ETIMEDOUT : .EIO
         case .stale: return .ESTALE
         case .invalidResource: return .EINVAL
+        case let .refused(code, _): return POSIXErrorCode(rawValue: code) ?? .EIO
         }
     }
 }
@@ -60,7 +64,7 @@ extension FSBridgeError: LocalizedError {
         case .disconnected: return "Onyx is not running, or has restarted since this drive was mounted."
         case .notFound: return "No such file or folder."
         case let .forbidden(message), let .conflict(message), let .quotaExceeded(message), let .invalid(message),
-             let .server(message):
+             let .server(message), let .refused(_, message):
             return message
         case let .storage(status): return "Storage refused the read (\(status))."
         case let .network(code): return "Storage could not be reached (\(code.rawValue))."

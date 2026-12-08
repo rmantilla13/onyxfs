@@ -20,6 +20,10 @@ extension DriveService {
             guard let self else { return }
             self.forgetWanted(scope)
             self.writers[scope.identifier] = nil
+            // Its sessions end with it, as when Onyx unmounts it: left open,
+            // a remount found the old responder, set up no writer, and what
+            // was copied then stayed pending until Onyx restarted.
+            self.endOnyxfsSessions(for: scope)
         }
         diskMounter = mounter
         // A disk mounting, failing or ejected shows in the menus and Settings.

@@ -323,4 +323,25 @@ struct FSBridgeClientTests {
         try Data("x".utf8).write(to: file)
         await #expect(throws: expected) { try await client.putFile(path: "/f", from: file) }
     }
+
+    // MARK: - Errnos
+
+    /// A folder not empty, or no room on this Mac, reaches Finder as itself —
+    /// not as EEXIST or an I/O error — and only the errnos a status cannot say
+    /// are taken from the answer.
+    @Test func anAnswerNamesTheErrnoItsStatusCannot() throws {
+        func refusal(_ status: Int, _ json: String) -> Error? {
+            let response = HTTPURLResponse(url: URL(string: "http://127.0.0.1/fs/v1/item")!, statusCode: status,
+                                           httpVersion: "HTTP/1.1", headerFields: nil)!
+            do { try FSBridgeClient.check(response, Data(json.utf8)); return nil } catch { return error }
+        }
+        let notEmpty = refusal(409, #"{"error":"The folder is not empty.","errno":\#(ENOTEMPTY)}"#) as? FSBridgeError
+        #expect(notEmpty == .refused(ENOTEMPTY, "The folder is not empty."))
+        #expect(notEmpty?.posixCode == .ENOTEMPTY)
+        #expect(ClientBridge.failure(notEmpty!).errno == ENOTEMPTY)
+        #expect((refusal(507, #"{"error":"Full.","errno":\#(ENOSPC)}"#) as? FSBridgeError)?.posixCode == .ENOSPC)
+        // From an older app, or an errno the status already says: the status decides.
+        #expect(refusal(409, #"{"error":"Taken."}"#) as? FSBridgeError == .conflict("Taken."))
+        #expect(refusal(403, #"{"error":"No.","errno":\#(EPERM)}"#) as? FSBridgeError == .forbidden("No."))
+    }
 }

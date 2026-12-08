@@ -45,8 +45,18 @@ private actor FakeBridge: EngineBridge {
         files[path] = (file.id, bytes, "v\(Int(file.version.dropFirst())! + 1)")
     }
 
+    /// The change feed's connection drops this many times (as a long-poll
+    /// across sleep does); `sessionEnded`: the app no longer knows the
+    /// session, so everything is refused.
+    var feedDrops = 0
+    var sessionEnded = false
+    var feedCalls = 0
+    func dropFeed(_ times: Int) { feedDrops = times }
+    func endSession() { sessionEnded = true }
+
     func volume() async throws -> BridgeVolume {
-        BridgeVolume(name: "Client Deliverables", readOnly: readOnly, totalBytes: 0, usedBytes: 100, fileCount: Int64(files.count))
+        if sessionEnded { throw BridgeFailure.disconnected }
+        return BridgeVolume(name: "Client Deliverables", readOnly: readOnly, totalBytes: 0, usedBytes: 100, fileCount: Int64(files.count))
     }
 
     func list(_ path: String) async throws -> [BridgeEntry] {
@@ -182,6 +192,12 @@ private actor FakeBridge: EngineBridge {
     func unzipFailed(_ failure: UnzipFailure) async { unzips.append(failure) }
 
     func changes(since generation: UInt64) async throws -> BridgeChanges {
+        feedCalls += 1
+        if sessionEnded { throw BridgeFailure.disconnected }
+        if feedDrops > 0 {
+            feedDrops -= 1
+            throw BridgeFailure.disconnected
+        }
         while pendingChanges.isEmpty {
             try await Task.sleep(nanoseconds: 5_000_000)
         }
@@ -1607,6 +1623,37 @@ private func makeEngine(_ bridge: FakeBridge, holdEmptyFor: TimeInterval = Drive
         #expect(ids.contains(a.id) && ids.contains(b.id))
         #expect(try await engine.lookup("a.mov", in: footage.id).size == 2)
         #expect(try await engine.children(of: footage.id).map(\.name) == ["a.mov", "c.mov"])
+        await engine.shutdown()
+    }
+
+    @Test func aDroppedConnectionDoesNotStopWebChanges() async throws {
+        let bridge = FakeBridge()
+        await bridge.addFolder("/Footage")
+        await bridge.addFile("/Footage/a.mov", Data([1]))
+        let engine = try await makeEngine(bridge)
+        let footage = try await engine.lookup("Footage", in: DriveEngine.rootID)
+        let a = try await engine.lookup("a.mov", in: footage.id)
+        await bridge.dropFeed(2)
+        let heard = Heard()
+        await engine.observeChanges { ids, all in Task { await heard.add(ids, all) } }
+        await bridge.replaceBytes("/Footage/a.mov", Data([9, 9]))
+        await bridge.push(BridgeChanges(generation: 5, paths: ["/Footage"]))
+        for _ in 0..<400 where await heard.ids.isEmpty { try await Task.sleep(nanoseconds: 5_000_000) }
+        #expect(await heard.ids.contains(a.id))
+        await engine.shutdown()
+    }
+
+    @Test func anEndedSessionStopsTheWatch() async throws {
+        let bridge = FakeBridge()
+        let engine = try await makeEngine(bridge)
+        await bridge.endSession()
+        await engine.observeChanges { _, _ in }
+        // Three asks a second apart, then it gives up: the feed is not asked again.
+        try await Task.sleep(nanoseconds: 2_600_000_000)
+        let calls = await bridge.feedCalls
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        #expect(calls == 1)
+        #expect(await bridge.feedCalls == 1)
         await engine.shutdown()
     }
 }

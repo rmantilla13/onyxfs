@@ -179,7 +179,11 @@ public actor DriveWriter {
             job = try await uploads.enqueue(from: file, scope: scope, filespaceId: filespaceId, folder: folder, name: name,
                                             mime: mime, replaceOf: replaceOf, created: created, modified: modified)
         } catch {
-            throw Failure.posix(EIO, error.localizedDescription)
+            // This Mac's disk full is said as such: Finder stops the copy
+            // saying there is no room, not with an I/O error.
+            let full = (error as NSError).domain == NSCocoaErrorDomain && (error as NSError).code == NSFileWriteOutOfSpaceError
+                || ((error as NSError).domain == NSPOSIXErrorDomain && (error as NSError).code == Int(ENOSPC))
+            throw Failure.posix(full ? ENOSPC : EIO, error.localizedDescription)
         }
         let entry = Pending(job: job.id, path: path, size: job.size, staged: job.staged,
                             modified: modified ?? Date(), created: created, failed: nil, replaceOf: replaceOf)
@@ -205,7 +209,11 @@ public actor DriveWriter {
     /// a new copy, then move it over the old).
     public func rename(from: String, to: String, replace: Bool) async throws {
         guard from != to else { return }
-        let target = await tree.item(at: to) ?? pending[to].map { .file(id: "pending:\($0.job)") }
+        // Only the case changes ("footage" → "Footage"): names are matched
+        // case-insensitively, so the item found at `to` is the one moving —
+        // not something in its way.
+        let caseOnly = Self.sameName(from, to)
+        let target = caseOnly ? nil : await tree.item(at: to) ?? pending[to].map { .file(id: "pending:\($0.job)") }
         if target != nil, !replace { throw Failure.posix(EEXIST, nil) }
         let (newFolder, newName) = try Self.split(to)
         if target == .folder, pending[from] != nil { throw Failure.posix(EISDIR, nil) }
@@ -258,7 +266,11 @@ public actor DriveWriter {
         case .folder?:
             if target != nil { throw Failure.posix(EEXIST, "A folder cannot replace another item.") }
             let source = await serverFolder(from)
-            let destination = await serverFolder(to)
+            // Looked up whole, a new case of the same name finds the folder
+            // itself: its new name goes on the folder it is in instead.
+            let destination = caseOnly
+                ? [await serverFolder(newFolder), newName].filter { !$0.isEmpty }.joined(separator: "/")
+                : await serverFolder(to)
             try await server { try await self.api.moveFolder(from: source, to: destination, filespaceId: self.filespaceId) }
             // Files still on their way into it go where it went. Else they
             // land in its old place — which the app that moved it may remove
@@ -272,7 +284,13 @@ public actor DriveWriter {
                     arrived[path] = nil
                     continue
                 }
-                await uploads.retarget(moving.job, folder: await serverFolder(folder), name: name, replacing: moving.replaceOf)
+                // A new case of the same name: looked up, the folder would
+                // still be found under its old spelling, and the file recreate
+                // it beside the renamed one.
+                let landing = caseOnly
+                    ? destination + folder.dropFirst(Self.relative(to).count)
+                    : await serverFolder(folder)
+                await uploads.retarget(moving.job, folder: landing, name: name, replacing: moving.replaceOf)
                 var moved = moving
                 moved.path = newPath
                 unlist(path)
@@ -451,6 +469,12 @@ public actor DriveWriter {
     }
 
     /// "/Footage/Day 1/Take 1.mov" → ("Footage/Day 1", "Take 1.mov").
+    /// One path, spelled with other cases or another Unicode form.
+    static func sameName(_ a: String, _ b: String) -> Bool {
+        guard let a = MirrorIndex.normalize(a), let b = MirrorIndex.normalize(b) else { return false }
+        return MirrorIndex.key(a) == MirrorIndex.key(b)
+    }
+
     static func split(_ path: String) throws -> (folder: String, name: String) {
         let parts = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         guard let name = parts.last, !parts.contains(".."), !parts.contains(".") else { throw Failure.posix(EINVAL, nil) }

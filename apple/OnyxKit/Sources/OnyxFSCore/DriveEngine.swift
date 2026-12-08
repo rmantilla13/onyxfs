@@ -278,7 +278,8 @@ public actor DriveEngine {
     /// Nothing is fetched yet: an app that truncates first (most saves)
     /// never downloads the old bytes.
     public func beginWriting(_ id: UInt64, truncating: Bool) async throws {
-        guard let node = nodes[id], !node.isDirectory else { throw VolumeError.posix(EISDIR) }
+        guard let node = nodes[id] else { throw VolumeError.posix(ESTALE) }
+        guard !node.isDirectory else { throw VolumeError.posix(EISDIR) }
         if node.localOnly { return }
         guard !readOnly, !node.readOnly else { throw VolumeError.posix(EACCES) }
         if writing[id] == nil { writing[id] = Writing() }
@@ -287,7 +288,8 @@ public actor DriveEngine {
 
     public func write(_ id: UInt64, at offset: Int64, data: Data) async throws -> Int {
         lastChange = now()
-        guard var node = nodes[id], !node.isDirectory else { throw VolumeError.posix(EISDIR) }
+        guard var node = nodes[id] else { throw VolumeError.posix(ESTALE) }
+        guard !node.isDirectory else { throw VolumeError.posix(EISDIR) }
         if node.localOnly {
             let n = try await wrap { try await self.local.write(node.path, at: offset, data) }
             node.size = await local.size(node.path)
@@ -308,7 +310,8 @@ public actor DriveEngine {
 
     public func setSize(_ id: UInt64, to size: UInt64) async throws -> VolumeNode {
         lastChange = now()
-        guard var node = nodes[id], !node.isDirectory else { throw VolumeError.posix(EISDIR) }
+        guard var node = nodes[id] else { throw VolumeError.posix(ESTALE) }
+        guard !node.isDirectory else { throw VolumeError.posix(EISDIR) }
         if node.localOnly {
             try await wrap { try await self.local.truncate(node.path, to: size) }
         } else {
@@ -920,12 +923,40 @@ public actor DriveEngine {
                     let news = try await self.bridge.changes(since: since)
                     await self.apply(news)
                 } catch BridgeFailure.disconnected {
-                    return
+                    // A dropped connection reads the same as the app gone
+                    // (FSBridgeClient.bridgeError) — a long-poll across sleep,
+                    // or the listener at its limit. Only a session that no
+                    // longer answers ends the watch: left stopped, web changes
+                    // never reached this disk again until it was remounted.
+                    guard await self.sessionAnswers() else { return }
+                    // A listener turning new connections away answers a probe
+                    // on a kept one: asked again at once, it would be asked in
+                    // a loop.
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
                 } catch {
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
                 }
             }
         }
+    }
+
+    /// Whether the app still knows this volume's session: asked up to three
+    /// times a second apart, so one more dropped connection is not taken for
+    /// the end. False once it refuses the session, or cannot be reached.
+    private func sessionAnswers() async -> Bool {
+        for attempt in 0..<3 {
+            if attempt > 0 { try? await Task.sleep(nanoseconds: 1_000_000_000) }
+            if Task.isCancelled { return false }
+            do {
+                volume = try await bridge.volume()
+                return true
+            } catch BridgeFailure.disconnected {
+                continue
+            } catch {
+                return true // slow or odd, but there: the watch goes on
+            }
+        }
+        return false
     }
 
     public func shutdown() {

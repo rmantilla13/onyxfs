@@ -127,7 +127,7 @@ final class OnyxVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperations,
         // re-read from the start rather than skipping or repeating a name.
         let listing = UInt64(truncatingIfNeeded: children.map { "\($0.id)\u{0}\($0.name)" }.joined(separator: "\u{1}").hashValue)
         if verifier.rawValue != 0, verifier.rawValue != listing, cookie.rawValue != 0 {
-            throw fs_errorForPOSIXError(Int32(FSError.Code.invalidDirectoryCookie.rawValue))
+            throw FSError(.invalidDirectoryCookie)
         }
         var position = cookie.rawValue
         if wanted == nil {
@@ -145,7 +145,7 @@ final class OnyxVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperations,
         }
         let start = Int(position) - (wanted == nil ? 2 : 0)
         guard start >= 0, start <= children.count else {
-            throw fs_errorForPOSIXError(Int32(FSError.Code.invalidDirectoryCookie.rawValue))
+            throw FSError(.invalidDirectoryCookie)
         }
         for (offset, child) in children[start...].enumerated() {
             let next = FSDirectoryCookie(rawValue: UInt64(start + offset + 1 + (wanted == nil ? 2 : 0)))
