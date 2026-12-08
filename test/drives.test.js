@@ -18,7 +18,7 @@ import {
 delete process.env.DATABASE_URL;
 delete process.env.POSTGRES_URL;
 const { fileWriteDecision } = await import('../lib/db.js');
-const { etagOf } = await import('../lib/storage.js');
+const { etagOf, buildFilespaceSessionPolicy } = await import('../lib/storage.js');
 
 const drives = [
   { id: 'brand', prefix: 'brand-assets' },
@@ -248,5 +248,52 @@ describe('duplicates', () => {
     assert.deepEqual(copiesToRemove(g, { 'aaa:100': 'a3' }).map((x) => x.id).sort(), ['a1', 'a2', 'b2'], 'a chosen keeper');
     assert.deepEqual(copiesToRemove(g, { 'aaa:100': 'zzz' }).map((x) => x.id).sort(), ['a1', 'a3', 'b2'], 'a keeper not in the set falls back to the default');
     assert.equal(bytesOf(copiesToRemove(g)), 5200);
+  });
+});
+
+describe('the STS session policy scopes to the drive prefix', () => {
+  // A minimal model of IAM StringLike over s3:prefix: the policy value is a
+  // pattern where "*" matches any run of characters. A ListObjectsV2 with
+  // Prefix=P is authorised iff P matches some pattern; S3 then returns every
+  // key that literally string-starts with P. So the security property is:
+  // no allowed Prefix may string-start a SIBLING drive's keys.
+  const allows = (policy, requestedPrefix) => {
+    const patterns = policy.Statement.find((s) => s.Sid === 'ListWithinPrefix').Condition.StringLike['s3:prefix'];
+    return patterns.some((pat) => {
+      const re = new RegExp(`^${pat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\\\*/g, '.*')}$`);
+      return re.test(requestedPrefix);
+    });
+  };
+
+  test('list is bounded at the "/" folder boundary — only "<prefix>/*"', () => {
+    const policy = buildFilespaceSessionPolicy({ bucket: 'b', prefix: 'drives/team' });
+    const prefixes = policy.Statement.find((s) => s.Sid === 'ListWithinPrefix').Condition.StringLike['s3:prefix'];
+    // The bare "drives/team" MUST NOT be present — that is the sibling-drive
+    // enumeration hole. Only the "/"-boundaried glob is allowed.
+    assert.deepEqual(prefixes, ['drives/team/*']);
+  });
+
+  test('a sibling drive that merely shares a stem cannot be listed', () => {
+    // "Team" -> drives/team, "Team Secret" -> drives/team-secret (both are
+    // permitted to coexist by prefixOverlap, so this pairing is real).
+    const policy = buildFilespaceSessionPolicy({ bucket: 'b', prefix: 'drives/team' });
+    // Own drive: allowed at the root and below.
+    assert.ok(allows(policy, 'drives/team/'), 'root listing of the drive');
+    assert.ok(allows(policy, 'drives/team/sub'), 'a folder within the drive');
+    // Sibling drive and bare-prefix probes: denied.
+    assert.equal(allows(policy, 'drives/team'), false, 'bare prefix (no slash) — would return sibling keys');
+    assert.equal(allows(policy, 'drives/team-secret'), false, 'a sibling drive sharing the stem');
+    assert.equal(allows(policy, 'drives/team-secret/'), false, 'the sibling drive root');
+    assert.equal(allows(policy, ''), false, 'a bucket-wide listing');
+    assert.equal(allows(policy, 'drives/'), false, 'the parent of all drives');
+  });
+
+  test('object actions are scoped to "<bucket>/<prefix>/*", and viewers cannot write', () => {
+    const viewer = buildFilespaceSessionPolicy({ bucket: 'b', prefix: 'drives/team', role: 'viewer' });
+    const obj = viewer.Statement.find((s) => s.Sid === 'ObjectsWithinPrefix');
+    assert.equal(obj.Resource, 'arn:aws:s3:::b/drives/team/*');
+    assert.deepEqual(obj.Action, ['s3:GetObject'], 'a viewer gets read only');
+    const editor = buildFilespaceSessionPolicy({ bucket: 'b', prefix: 'drives/team', role: 'editor' });
+    assert.ok(editor.Statement.find((s) => s.Sid === 'ObjectsWithinPrefix').Action.includes('s3:PutObject'));
   });
 });

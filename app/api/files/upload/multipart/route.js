@@ -5,6 +5,7 @@ import {
 } from '@/lib/db';
 import { requirePrincipal, uploadCheck, can, refusal } from '@/lib/authz';
 import { replacementTarget, replacementKey } from '@/lib/replace-content';
+import { cleanFolder, folderPathProblem } from '@/lib/folder-ops';
 import {
   getStorageConfig, storageMode, cfgForFilespace, choosePartSize, partCount, buildObjectKey,
   s3CreateMultipartUpload, s3PresignUploadParts, s3ListParts,
@@ -103,6 +104,16 @@ export async function POST(req) {
       const size = Number(body.size);
       if (body.size == null || !Number.isFinite(size) || size < 0) {
         return NextResponse.json({ error: 'The upload needs its size in bytes.' }, { status: 400 });
+      }
+
+      // The client folder is baked into the object key (buildObjectKey →
+      // folderToKeyPath, which does NOT strip ".."). Validate it as the folder
+      // create/rename routes do so a crafted "../secret" cannot put ".."
+      // segments in the key. Skipped for a replacement (folder is the file's
+      // own) and for an empty/root folder. See the presign route.
+      if (!replacing && cleanFolder(body.folder)) {
+        const fp = folderPathProblem(body.folder);
+        if (fp) return NextResponse.json({ error: fp }, { status: 400 });
       }
 
       // Scope to the filespace so the object lands exactly where the desktop

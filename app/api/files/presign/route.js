@@ -5,6 +5,7 @@ import { isThumbKey, thumbSiblingKey, thumbSizesFrom, PREVIEW_CACHE_CONTROL } fr
 import { getFilespaceForWrite, issueUploadKey, uploadKeyHeld } from '@/lib/db';
 import { requirePrincipal, uploadCheck, can, refusal } from '@/lib/authz';
 import { replacementTarget, replacementKey } from '@/lib/replace-content';
+import { cleanFolder, folderPathProblem } from '@/lib/folder-ops';
 
 export const runtime = 'nodejs';
 
@@ -118,6 +119,18 @@ export async function POST(req) {
     const size = Number(body.size);
     if (body.size == null || body.size === '' || !Number.isFinite(size) || size < 0) {
       return NextResponse.json({ error: 'The upload needs its size in bytes.' }, { status: 400 });
+    }
+    // A client-supplied folder is baked into the object key (buildObjectKey →
+    // folderToKeyPath, which does NOT strip ".."), so validate it exactly as
+    // the folder create/rename routes do — otherwise a crafted folder like
+    // "../secret" produces a key with ".." segments. That does not escape the
+    // drive at the S3 layer (the literal key still starts with the drive
+    // prefix), but a read-write mount could resolve the ".." on the client's
+    // filesystem. Skipped for a replacement (its folder is the file's own)
+    // and for an empty/root folder.
+    if (!replacing && cleanFolder(folder)) {
+      const fp = folderPathProblem(folder);
+      if (fp) return NextResponse.json({ error: fp }, { status: 400 });
     }
     // New contents are held to the drive the file is in (theirs land in the
     // same folder), and count only what they add to the file's size.
