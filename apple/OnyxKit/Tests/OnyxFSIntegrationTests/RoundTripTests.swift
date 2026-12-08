@@ -114,13 +114,13 @@ import Testing
 
         let top = try await engine.children(of: DriveEngine.rootID)
         #expect(Set(top.map(\.name)) == ["Readme.md", ".metadata_never_index", "com.apple.timemachine.donotpresent",
-                                         ".VolumeIcon.icns", "._."])
+                                         ".VolumeIcon.icns"])
         let icon = try await engine.lookup(".VolumeIcon.icns", in: DriveEngine.rootID)
         #expect(icon.hidden && icon.size == UInt64(icns.count))
         #expect(try await engine.read(icon.id, at: 0, count: icns.count + 1) == icns)
-        let root = try await engine.lookup("._.", in: DriveEngine.rootID)
-        #expect(root.hidden)
-        #expect(AppleDouble.finderFlags(of: try await engine.read(root.id, at: 0, count: 8192)) == AppleDouble.hasCustomIcon)
+        // The flag that shows it, where the kernel asks for the root's Finder info.
+        let info = try await engine.xattr(named: FinderInfo.attribute, of: DriveEngine.rootID)
+        #expect(FinderInfo.flags(of: info) == FinderInfo.hasCustomIcon)
         #expect(await server.calls.isEmpty, "none of it reaches the server")
 
         // A drive with no icon mounts as it did.

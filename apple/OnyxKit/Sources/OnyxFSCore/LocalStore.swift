@@ -10,8 +10,8 @@ import Foundation
 ///
 /// Extended attributes live here rather than nowhere because a volume that
 /// has none makes macOS write them as `._name` files beside every file
-/// copied onto it (AppleDouble) — here, at least, those would never be
-/// uploaded, but they would be written for every file.
+/// copied onto it (AppleDouble): a 4 KB file for each, rewritten for each
+/// attribute. Those an older onyxfs left are taken in as the store opens.
 ///
 /// Layout: `index.json` (paths → blobs, folders, dates; attribute names →
 /// values or blobs), `index-<generation>.log` (every change since it was
@@ -62,7 +62,15 @@ public actor LocalStore {
         /// not its log, and says nothing.
         var generation: String?
         var files: [String: Entry] = [:]
+        /// By item, its path as the volume compares names (key(_:)).
         var attributes: [String: [String: Attribute]] = [:]
+        /// Written by an onyxfs that keeps attributes itself: by key(_:),
+        /// with every `._` file it held then taken in. An index from before
+        /// says nothing of it: its paths are made keys, and its `._` files
+        /// taken in, as it opens. After that only a `._` file made since —
+        /// in the log, as an older onyxfs run meanwhile would leave it — is
+        /// looked at, not every one at every open.
+        var keepsAttributes: Bool?
         /// The SHA-256 of the drive's icon as last placed (placeVolumeIcon):
         /// an icon at the root with other bytes is the person's own.
         var volumeIcon: String?
@@ -72,7 +80,7 @@ public actor LocalStore {
         /// Not saved: made again as the index is read.
         var children: [String: Set<String>] = [:]
 
-        enum CodingKeys: String, CodingKey { case generation, files, attributes, volumeIcon }
+        enum CodingKeys: String, CodingKey { case generation, files, attributes, keepsAttributes, volumeIcon }
     }
 
     /// One change, as the log has it: what one path holds now.
@@ -118,7 +126,30 @@ public actor LocalStore {
         var index = saved.index
         var snapshotBytes = saved.bytes, logBytes = 0
         var disk = DiskWrites()
-        if saved.logged != nil || index.generation == nil {
+        // What an older onyxfs left — attributes kept by the path as it was
+        // named, the `._` files beside its items — taken in only once
+        // index.json says so: until then the index on disk names them, and
+        // their blobs stay. What could not be written leaves the store as it was.
+        var adopting = index
+        var adoption = Adoption()
+        var adopted = false
+        let older = index.keepsAttributes != true
+        if older { Self.foldKeys(&adopting, into: &adoption) }
+        let doubles = older ? Array(index.files.keys) : Array(saved.doubles)
+        if Self.adoptAppleDoubleFiles(&adopting, among: doubles, blobs: blobs, into: &adoption) || older {
+            adopting.keepsAttributes = true
+            if let written = Self.snapshot(&adopting, in: directory) {
+                index = adopting
+                snapshotBytes = written
+                disk.snapshots = 1
+                disk.snapshotBytes = written
+                adopted = true
+                for blob in adoption.released { try? FileManager.default.removeItem(at: blobs.appendingPathComponent(blob)) }
+            } else {
+                for blob in adoption.made { try? FileManager.default.removeItem(at: blobs.appendingPathComponent(blob)) }
+            }
+        }
+        if !adopted, saved.logged != nil || index.generation == nil {
             // Folded in now, so the log starts empty and stays short; and a
             // store that is new, or from before logs, gets a generation for
             // its log to go by.
@@ -177,17 +208,21 @@ public actor LocalStore {
         Date(timeIntervalSince1970: index.files[path]?.modified ?? 0)
     }
 
+    /// New, with no attributes, nor anything in it (whatever an item gone
+    /// from this path left).
     public func createFile(_ path: String) throws {
         guard index.files[path] == nil else { throw Failure.posix(EEXIST) }
         let blob = UUID().uuidString
         guard FileManager.default.createFile(atPath: blobURL(blob).path, contents: nil) else { throw Failure.posix(EIO) }
         change(.file(path: path, entry: Entry(blob: blob, directory: false, modified: Date().timeIntervalSince1970)))
+        removingAttributes(index.walk(Self.key(path)))
         save()
     }
 
     public func createDirectory(_ path: String) throws {
         guard index.files[path] == nil else { throw Failure.posix(EEXIST) }
         change(.file(path: path, entry: Entry(blob: nil, directory: true, modified: Date().timeIntervalSince1970)))
+        removingAttributes(index.walk(Self.key(path)))
         save()
     }
 
@@ -229,17 +264,25 @@ public actor LocalStore {
 
     /// A rename or move: the item and everything under it, bytes and
     /// attributes, now answer to the new path. What was at the new path is
-    /// replaced.
+    /// replaced, as rename(2) replaces it: its bytes, and its attributes even
+    /// when what takes its place is the drive's. The same item by another
+    /// case or Unicode form is not another.
     public func move(_ from: String, to: String) {
         guard from != to else { return }
-        if index.files[from] != nil { removing(to) }
-        let under = index.walk(from)
-        let files = under.compactMap { key in index.files[key].map { (key, $0) } }
-        let attributes = under.compactMap { key in index.attributes[key].map { (key, $0) } }
+        let was = Self.key(from), now = Self.key(to)
+        let moving = { (key: String) in key == was || key.hasPrefix(was + "/") }
+        if was != now {
+            if index.files[from] != nil { removingFiles(to) }
+            removingAttributes(index.walk(now).filter { !moving($0) })
+        }
+        let files = index.walk(from).compactMap { key in index.files[key].map { (key, $0) } }
         for (key, _) in files { change(.file(path: key, entry: nil)) }
         for (key, entry) in files { change(.file(path: to + key.dropFirst(from.count), entry: entry)) }
-        for (key, _) in attributes { change(.attributes(path: key, values: nil)) }
-        for (key, values) in attributes { change(.attributes(path: to + key.dropFirst(from.count), values: values)) }
+        if was != now {
+            let attributes = index.walk(was).compactMap { key in index.attributes[key].map { (key, $0) } }
+            for (key, _) in attributes { change(.attributes(path: key, values: nil)) }
+            for (key, values) in attributes { change(.attributes(path: now + key.dropFirst(was.count), values: values)) }
+        }
         save()
     }
 
@@ -277,7 +320,7 @@ public actor LocalStore {
     // MARK: - Extended attributes (any item's, local or not)
 
     public func attribute(_ name: String, of path: String) throws -> Data {
-        guard let stored = index.attributes[path]?[name] else { throw Failure.posix(ENOATTR) }
+        guard let stored = index.attributes[Self.key(path)]?[name] else { throw Failure.posix(ENOATTR) }
         if let inline = stored.inline { return inline }
         guard let blob = stored.blob, let data = try? Data(contentsOf: blobURL(blob)) else { throw Failure.posix(ENOATTR) }
         return data
@@ -285,52 +328,67 @@ public actor LocalStore {
 
     /// `value` nil removes it. createOnly / replaceOnly are XATTR_CREATE and
     /// XATTR_REPLACE.
+    ///
+    /// Finder info is kept as macOS's own file systems keep it: exactly 32
+    /// bytes (ERANGE otherwise — the kernel reads it into 32), and only
+    /// zeros is none at all.
     public func setAttribute(_ name: String, of path: String, to value: Data?, createOnly: Bool = false, replaceOnly: Bool = false) throws {
-        var values = index.attributes[path] ?? [:]
+        let item = Self.key(path)
+        var values = index.attributes[item] ?? [:]
         let existing = values[name]
+        var value = value
+        if name == FinderInfo.attribute, let info = value {
+            guard info.count == FinderInfo.size else { throw Failure.posix(ERANGE) }
+            if FinderInfo.isEmpty(info) {
+                if createOnly, existing != nil { throw Failure.posix(EEXIST) }
+                if replaceOnly, existing == nil { throw Failure.posix(ENOATTR) }
+                guard existing != nil else { return }
+                value = nil
+            }
+        }
         if let value {
             if createOnly, existing != nil { throw Failure.posix(EEXIST) }
             if replaceOnly, existing == nil { throw Failure.posix(ENOATTR) }
             guard value.count <= Self.maximumAttributeSize else { throw Failure.posix(E2BIG) }
-            var stored = Attribute(inline: nil, blob: nil)
-            if value.count <= Self.inlineLimit {
-                stored.inline = value
-            } else {
-                let blob = UUID().uuidString
-                do { try value.write(to: blobURL(blob), options: .atomic) } catch { throw Failure.posix(EIO) }
-                stored.blob = blob
-            }
-            values[name] = stored
+            // The same again (Finder sets what is there as it copies): no
+            // line in the log.
+            if let existing, existing.inline == value { return }
+            values[name] = try Self.stored(value, in: blobs)
         } else {
             guard existing != nil else { throw Failure.posix(ENOATTR) }
             values[name] = nil
         }
         // The value it had keeps its blob until the change is on disk.
         if let blob = existing?.blob { unused.append(blob) }
-        change(.attributes(path: path, values: values))
+        change(.attributes(path: item, values: values))
         save()
     }
 
     public func attributeNames(of path: String) -> [String] {
-        (index.attributes[path]?.keys).map { $0.sorted() } ?? []
+        (index.attributes[Self.key(path)]?.keys).map { $0.sorted() } ?? []
     }
 
     /// An item gone from the drive (deleted on the web, or here) takes its
-    /// attributes with it.
+    /// attributes with it, and a folder those of everything in it.
     public func removeAttributes(under path: String) {
-        removingAttributes(index.walk(path))
+        removingAttributes(index.walk(Self.key(path)))
         save()
     }
+
+    /// An item's attributes are found by its path as the volume compares
+    /// names: ignoring case, the Unicode form it was typed in, and the
+    /// spaces the server trims (DriveEngine.fold). The kernel names an item
+    /// as it was asked for; the web, as it was saved.
+    static func key(_ path: String) -> String { DriveEngine.fold(path) }
 
     // MARK: - The drive's icon
 
     static let volumeIconPath = "/.VolumeIcon.icns"
-    static let rootAttributesPath = "/" + AppleDouble.rootName
 
     /// The drive's icon on its disk, where macOS looks for a disk's own:
     /// `.VolumeIcon.icns` at the root, and Finder's custom-icon flag in the
-    /// root's Finder info, which on this volume is in `._.` (AppleDouble).
-    /// Both are macOS's files, so they live here, never on the web.
+    /// root's Finder info (its com.apple.FinderInfo attribute). Both are
+    /// macOS's, so they live here, never on the web.
     ///
     /// Placed as the disk mounts, before Finder first looks at it, and again
     /// whenever the app draws the drive a new one. An icon the person gave
@@ -354,18 +412,11 @@ public actor LocalStore {
             change(.volumeIcon(digest: digest))
             save()
         }
-
-        let attributes = Self.rootAttributesPath
-        if let current = try? contents(attributes) {
-            // Finder may keep more of the root's here: only the flag changes.
-            if let flagged = AppleDouble.settingFinderFlags(AppleDouble.hasCustomIcon, in: current), flagged != current {
-                try rewrite(attributes, with: flagged)
-            }
-        } else {
-            if exists(attributes) { remove(attributes) }
-            try createFile(attributes)
-            try rewrite(attributes, with: AppleDouble.file(finderFlags: AppleDouble.hasCustomIcon))
-        }
+        // Finder may keep more of the root's in its Finder info (where its
+        // window was): only the flag changes.
+        let info = try? attribute(FinderInfo.attribute, of: "/")
+        let flagged = FinderInfo.setting(FinderInfo.hasCustomIcon, in: info)
+        if flagged != info { try setAttribute(FinderInfo.attribute, of: "/", to: flagged) }
     }
 
     // MARK: -
@@ -402,15 +453,20 @@ public actor LocalStore {
 
     private func touch(_ path: String) { setModified(path, to: Date()) }
 
-    /// What `remove` does, saved by the caller.
+    /// What `remove` does, saved by the caller: the local files at and under
+    /// `path`, and the attributes of the item and of everything in it.
     private func removing(_ path: String) {
-        let under = index.walk(path)
-        for key in under {
+        let attributes = index.walk(Self.key(path))
+        removingFiles(path)
+        removingAttributes(attributes)
+    }
+
+    private func removingFiles(_ path: String) {
+        for key in index.walk(path) {
             guard let entry = index.files[key] else { continue }
             if let blob = entry.blob { unused.append(blob) }
             change(.file(path: key, entry: nil))
         }
-        removingAttributes(under)
     }
 
     private func removingAttributes(_ paths: [String]) {
@@ -419,6 +475,98 @@ public actor LocalStore {
             unused += values.values.compactMap(\.blob)
             change(.attributes(path: path, values: nil))
         }
+    }
+
+    // MARK: - AppleDouble files an older onyxfs left
+
+    /// What taking in `._` files made and let go of: blobs for values too
+    /// large for the index, and the `._` files' own.
+    struct Adoption {
+        var made: [String] = []
+        var released: [String] = []
+    }
+
+    /// An index from before attributes were kept by key(_:) has them by the
+    /// path as it was named: they are kept by key now, an attribute already
+    /// there by its key kept as the newer.
+    static func foldKeys(_ index: inout Index, into adoption: inout Adoption) {
+        for (path, values) in index.attributes {
+            let item = key(path)
+            guard item != path else { continue }
+            var merged = index.attributes[item] ?? [:]
+            for (name, value) in values {
+                if merged[name] == nil { merged[name] = value } else if let blob = value.blob { adoption.released.append(blob) }
+            }
+            index.apply(.attributes(path: path, values: nil))
+            index.apply(.attributes(path: item, values: merged))
+        }
+    }
+
+    /// Under an older onyxfs the kernel kept every attribute of the volume's
+    /// items in `._` files (AppleDouble), which this store kept for it as
+    /// local files. It asks the volume now and never reads those again, so
+    /// each becomes its item's own attributes and goes — as dot_clean(1)
+    /// merges them, keeping an attribute the item already has as the newer.
+    /// The root's are in `._.`. A `._` file that is not AppleDouble, or holds
+    /// a value too large to keep, is left as it is. Only `paths` are looked
+    /// at. → whether any was taken in.
+    static func adoptAppleDoubleFiles(_ index: inout Index, among paths: [String], blobs: URL,
+                                      into adoption: inout Adoption) -> Bool {
+        var changed = false
+        let folder = blobs.path
+        for path in paths {
+            let name = Index.name(of: path)
+            guard name.hasPrefix("._"), name.count > 2, let entry = index.files[path], !entry.directory,
+                  let parent = Index.folder(of: path), let blob = entry.blob,
+                  let data = appleDouble(at: folder + "/" + blob),
+                  let contents = AppleDouble.contents(of: data),
+                  contents.all.allSatisfy({ $0.value.count <= maximumAttributeSize }) else { continue }
+            let owner: String
+            if name == AppleDouble.rootName {
+                guard parent == "/" else { continue } // the kernel makes one for the root alone
+                owner = "/"
+            } else {
+                owner = DriveEngine.join(parent, String(name.dropFirst(2)))
+            }
+            let item = key(owner)
+            var values = index.attributes[item] ?? [:]
+            for attribute in contents.all where values[attribute.name] == nil {
+                guard let stored = try? stored(attribute.value, in: blobs) else { continue }
+                if let made = stored.blob { adoption.made.append(made) }
+                values[attribute.name] = stored
+            }
+            index.apply(.attributes(path: item, values: values))
+            index.apply(.file(path: path, entry: nil))
+            adoption.released.append(blob)
+            changed = true
+        }
+        return changed
+    }
+
+    /// A `._` file's bytes when it begins as AppleDouble does, and is no
+    /// larger than one holding what could be taken in. A `._` name is not
+    /// always macOS's: the person's own file by such a name, whatever its
+    /// size, is looked at, not read. Plain file calls: a store from before
+    /// may hold thousands of these.
+    private static func appleDouble(at path: String) -> Data? {
+        let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var start = [UInt8](repeating: 0, count: 8)
+        var info = stat()
+        guard pread(fd, &start, 8, 0) == 8, start == [0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00], // magic, version 2
+              fstat(fd, &info) == 0, info.st_size <= off_t(maximumAttributeSize + (1 << 20)) else { return nil }
+        var data = Data(count: Int(info.st_size))
+        let read = data.withUnsafeMutableBytes { pread(fd, $0.baseAddress, Int(info.st_size), 0) }
+        return read == Int(info.st_size) ? data : nil
+    }
+
+    /// A value as kept: in the index when small, else in a blob of its own.
+    private static func stored(_ value: Data, in blobs: URL) throws -> Attribute {
+        guard value.count > inlineLimit else { return Attribute(inline: value, blob: nil) }
+        let blob = UUID().uuidString
+        do { try value.write(to: blobs.appendingPathComponent(blob), options: .atomic) } catch { throw Failure.posix(EIO) }
+        return Attribute(inline: nil, blob: blob)
     }
 
     // MARK: - On disk
@@ -519,10 +667,10 @@ public actor LocalStore {
     }
 
     /// index.json, then each change its log holds, in order; what index.json
-    /// took; and, when it has a log, how much of that is whole lines. A line
-    /// cut short — a crash as it was written — says nothing, and is passed
-    /// over.
-    static func load(_ directory: URL) -> (index: Index, bytes: Int, logged: Int?) {
+    /// took; when it has a log, how much of that is whole lines; and the
+    /// `._` files the log made (keepsAttributes). A line cut short — a crash
+    /// as it was written — says nothing, and is passed over.
+    static func load(_ directory: URL) -> (index: Index, bytes: Int, logged: Int?, doubles: Set<String>) {
         var index = Index()
         var bytes = 0
         if let data = try? Data(contentsOf: directory.appendingPathComponent(indexFile)),
@@ -532,9 +680,9 @@ public actor LocalStore {
         }
         index.linkAll()
         guard let generation = index.generation,
-              let log = try? Data(contentsOf: logURL(generation, in: directory)) else { return (index, bytes, nil) }
+              let log = try? Data(contentsOf: logURL(generation, in: directory)) else { return (index, bytes, nil, []) }
         let whole = log.lastIndex(of: 0x0A).map { log.distance(from: log.startIndex, to: $0) + 1 } ?? 0
-        guard whole > 0 else { return (index, bytes, whole) }
+        guard whole > 0 else { return (index, bytes, whole, []) }
         // The whole lines read as one array, "[line,line]": a decoder for
         // each line took half as long again. Should that not read — a line
         // spoilt, though a crash leaves one only at the end, past the last
@@ -549,10 +697,14 @@ public actor LocalStore {
         let decoder = JSONDecoder()
         let calls = (try? decoder.decode([[Change]].self, from: all))
             ?? log.prefix(whole).split(separator: 0x0A).compactMap { try? decoder.decode([Change].self, from: Data($0)) }
+        var doubles: Set<String> = []
         for changes in calls {
-            for change in changes { index.apply(change) }
+            for change in changes {
+                index.apply(change)
+                if case let .file(path, entry) = change, entry != nil, path.contains("/._") { doubles.insert(path) }
+            }
         }
-        return (index, bytes, whole)
+        return (index, bytes, whole, doubles)
     }
 }
 

@@ -1,108 +1,139 @@
 import Foundation
 
 /// The AppleDouble files (`._name`) macOS keeps an item's Finder info and
-/// extended attributes in, on a volume that does not keep them itself. To
-/// the kernel an onyxfs volume is one of those: its xattr handler names no
-/// attributes (FSKit's "limited" support), so all of them go to `._` files —
-/// which are macOS's, and stay on this Mac (LocalOnly). A folder's are in
-/// `._<folder>` beside it; the root, with nothing beside it, has `._.`.
+/// extended attributes in, on a volume that does not keep them itself. An
+/// onyxfs volume keeps them itself now, but an older one's xattr handler
+/// named no attributes (FSKit's "limited" support), so the kernel wrote
+/// every one of them to a `._` file — which LocalOnly kept on this Mac. A
+/// folder's are in `._<folder>` beside it; the root, with nothing beside it,
+/// has `._.`.
 ///
-/// Only as much of the format as a disk's icon needs: a new file in the
-/// layout the kernel writes itself (xnu's vfs_xattr.c, create_xattrfile),
-/// and a Finder flag set in an existing one. Big-endian throughout.
+/// Read, never written: LocalStore turns each one into its item's own
+/// attributes (`adoptAppleDoubleFiles`). The layout is xnu's (vfs_xattr.c):
+/// a header naming two entries, Finder info then resource fork; the
+/// attributes in the Finder info entry after its 32 bytes, under an "ATTR"
+/// header. Big-endian throughout.
 enum AppleDouble {
     /// The root folder's.
     static let rootName = "._."
-    /// Finder's "this item has an icon of its own" (kHasCustomIcon): for a
-    /// disk, `.VolumeIcon.icns` at its root.
-    static let hasCustomIcon: UInt16 = 0x0400
 
     static let magic: UInt32 = 0x0005_1607
     static let version: UInt32 = 0x0002_0000
     static let finderInfoEntry: UInt32 = 9
     static let resourceForkEntry: UInt32 = 2
-    /// Where the Finder info starts: after the header and two entries.
-    static let finderInfoOffset = 0x32
-    static let size = 4096
-    /// The empty resource fork's header, which ends the file.
-    static let resourceForkLength = 286
+    /// The resource fork the kernel writes into every `._` file it makes, a
+    /// header and nothing in it: not a resource fork of the item's.
+    static let blankResourceForkTag = Data("This resource fork intentionally left blank   ".utf8)
+    static let blankResourceForkLength = 286
+    static let resourceForkAttribute = "com.apple.ResourceFork"
+    /// Where the attribute entries must end (xnu's ATTR_MAX_HDR_SIZE).
+    static let headerLimit = 64 << 10
 
-    /// A `._` file whose Finder info carries `flags`, and nothing else: an
-    /// attribute header with no attributes, and the empty resource fork,
-    /// "intentionally left blank" — byte for byte what macOS writes.
-    static func file(finderFlags flags: UInt16) -> Data {
-        var d = Data(count: size)
-        let fork = size - resourceForkLength
-        d.put(magic, at: 0)
-        d.put(version, at: 4)
-        d.replaceSubrange(8..<24, with: Data("Mac OS X        ".utf8))
-        d.put(UInt16(2), at: 24)
-        d.put(finderInfoEntry, at: 26)
-        d.put(UInt32(finderInfoOffset), at: 30)
-        d.put(UInt32(fork - finderInfoOffset), at: 34)
-        d.put(resourceForkEntry, at: 38)
-        d.put(UInt32(fork), at: 42)
-        d.put(UInt32(resourceForkLength), at: 46)
-        d.put(flags, at: finderInfoOffset + 8)
-        // The attribute header, after 32 bytes of Finder info and two of
-        // padding: "ATTR", a tag, where the attributes end, where their data
-        // starts (just past this header), and none of them.
-        let attributes = finderInfoOffset + 34
-        d.replaceSubrange(attributes..<attributes + 4, with: Data("ATTR".utf8))
-        d.put(UInt32(fork), at: attributes + 8)
-        d.put(UInt32(attributes + 36), at: attributes + 12)
-        // The empty resource fork: data and map at 256, a 30-byte map, and
-        // no types in it.
-        d.put(UInt32(0x100), at: fork)
-        d.put(UInt32(0x100), at: fork + 4)
-        d.put(UInt32(30), at: fork + 12)
-        d.replaceSubrange(fork + 16..<fork + 62, with: Data("This resource fork intentionally left blank   ".utf8))
-        d.put(UInt32(0x100), at: fork + 256)
-        d.put(UInt32(0x100), at: fork + 260)
-        d.put(UInt32(30), at: fork + 268)
-        d.put(UInt16(28), at: fork + 280)
-        d.put(UInt16(30), at: fork + 282)
-        d.put(UInt16(0xFFFF), at: fork + 284)
-        return d
-    }
+    struct Contents: Equatable {
+        /// 32 bytes; nil when there are none, or only zeros.
+        var finderInfo: Data?
+        /// Nil when there is none, or only the kernel's blank one.
+        var resourceFork: Data?
+        var attributes: [Attribute] = []
 
-    /// Where the Finder info's flags are in `data`; nil for anything but an
-    /// AppleDouble file with Finder info.
-    static func finderFlagsOffset(in data: Data) -> Int? {
-        guard data.count >= 26, data.uint32(at: 0) == magic, data.uint32(at: 4) == version else { return nil }
-        let count = Int(data.uint16(at: 24))
-        for i in 0..<count {
-            let entry = 26 + i * 12
-            guard entry + 12 <= data.count else { return nil }
-            guard data.uint32(at: entry) == finderInfoEntry else { continue }
-            let offset = Int(data.uint32(at: entry + 4)), length = Int(data.uint32(at: entry + 8))
-            guard length >= 32, offset + 32 <= data.count else { return nil }
-            return offset + 8
+        struct Attribute: Equatable {
+            var name: String
+            var value: Data
         }
-        return nil
+
+        /// Everything, as the item's extended attributes.
+        var all: [Attribute] {
+            var all: [Attribute] = []
+            if let finderInfo { all.append(Attribute(name: FinderInfo.attribute, value: finderInfo)) }
+            if let resourceFork { all.append(Attribute(name: AppleDouble.resourceForkAttribute, value: resourceFork)) }
+            return all + attributes
+        }
     }
 
-    static func finderFlags(of data: Data) -> UInt16? {
-        finderFlagsOffset(in: data).map { data.uint16(at: $0) }
-    }
-
-    /// `data` with `flags` set among its Finder flags, the rest as it was;
-    /// nil when it is not an AppleDouble file with Finder info.
-    static func settingFinderFlags(_ flags: UInt16, in data: Data) -> Data? {
-        guard let at = finderFlagsOffset(in: data) else { return nil }
-        var d = data
-        d.put(data.uint16(at: at) | flags, at: at)
-        return d
+    /// What an AppleDouble file holds; nil for anything that is not one.
+    static func contents(of data: Data) -> Contents? {
+        let d = Data(data) // indexed from 0
+        guard d.count >= 26, d.uint32(at: 0) == magic, d.uint32(at: 4) == version else { return nil }
+        var contents = Contents()
+        for i in 0..<Int(d.uint16(at: 24)) {
+            let entry = 26 + i * 12
+            guard entry + 12 <= d.count else { return nil }
+            let offset = Int(d.uint32(at: entry + 4)), length = Int(d.uint32(at: entry + 8))
+            guard offset <= d.count, length <= d.count - offset else { return nil }
+            switch d.uint32(at: entry) {
+            case finderInfoEntry where length >= FinderInfo.size:
+                let info = d.subdata(in: offset..<offset + FinderInfo.size)
+                if !FinderInfo.isEmpty(info) { contents.finderInfo = info }
+                // The attributes: after the Finder info and two bytes of
+                // padding, "ATTR" and a header 36 bytes long, the count of
+                // entries at 34; each entry the value's offset and length,
+                // flags, and the name's length (with its NUL) and name,
+                // padded to 4 bytes. Held to what xnu writes: the entries
+                // within the first 64 KiB, and values that do not overlap,
+                // so no more of them all told than the file holds — else a
+                // small file could name the same bytes thousands of times.
+                let header = offset + FinderInfo.size + 2
+                guard length >= FinderInfo.size + 2 + 36, d.subdata(in: header..<header + 4) == Data("ATTR".utf8) else { continue }
+                let entriesEnd = min(d.count, headerLimit)
+                var at = header + 36, values = 0
+                for _ in 0..<Int(d.uint16(at: header + 34)) {
+                    guard at + 11 <= entriesEnd else { return nil }
+                    let valueAt = Int(d.uint32(at: at)), valueLength = Int(d.uint32(at: at + 4))
+                    let nameLength = Int(d[at + 10])
+                    values += valueLength
+                    guard at + 11 + nameLength <= entriesEnd, valueAt <= d.count, valueLength <= d.count - valueAt,
+                          values <= d.count else { return nil }
+                    let name = d.subdata(in: at + 11..<at + 11 + nameLength).prefix { $0 != 0 }
+                    // Finder info and the resource fork have entries of
+                    // their own: one by those names here is not theirs.
+                    if !name.isEmpty, let name = String(data: name, encoding: .utf8),
+                       name != FinderInfo.attribute, name != resourceForkAttribute {
+                        contents.attributes.append(Contents.Attribute(name: name, value: d.subdata(in: valueAt..<valueAt + valueLength)))
+                    }
+                    at = (at + 11 + nameLength + 3) & ~3
+                }
+            case resourceForkEntry where length > 0:
+                let fork = d.subdata(in: offset..<offset + length)
+                let tag = 16..<16 + blankResourceForkTag.count
+                if length == blankResourceForkLength, fork.subdata(in: tag) == blankResourceForkTag { continue }
+                contents.resourceFork = fork
+            default:
+                continue
+            }
+        }
+        return contents
     }
 }
 
-private extension Data {
-    mutating func put<T: FixedWidthInteger>(_ value: T, at offset: Int) {
-        Swift.withUnsafeBytes(of: value.bigEndian) {
-            replaceSubrange(startIndex + offset..<startIndex + offset + MemoryLayout<T>.size, with: $0)
-        }
+/// Finder's 32 bytes about an item, its `com.apple.FinderInfo` attribute:
+/// type and creator, flags, where it sits in its window. Big-endian.
+enum FinderInfo {
+    static let attribute = "com.apple.FinderInfo"
+    static let size = 32
+    /// Finder's "this item has an icon of its own" (kHasCustomIcon): for a
+    /// disk, `.VolumeIcon.icns` at its root.
+    static let hasCustomIcon: UInt16 = 0x0400
+    static let flagsOffset = 8
+
+    static func flags(of info: Data) -> UInt16? {
+        info.count == size ? Data(info).uint16(at: flagsOffset) : nil
     }
 
+    /// `info` with `flags` set among its Finder flags and the rest as it
+    /// was; with none (or none of the right size), only the flags.
+    static func setting(_ flags: UInt16, in info: Data?) -> Data {
+        var d = info.flatMap { $0.count == size ? Data($0) : nil } ?? Data(count: size)
+        let value = (d.uint16(at: flagsOffset) | flags).bigEndian
+        Swift.withUnsafeBytes(of: value) { d.replaceSubrange(flagsOffset..<flagsOffset + 2, with: $0) }
+        return d
+    }
+
+    /// Only zeros: as good as none, which is how macOS's own file systems
+    /// keep it (asked for, they answer that there is none).
+    static func isEmpty(_ info: Data) -> Bool { info.allSatisfy { $0 == 0 } }
+}
+
+private extension Data {
     func uint32(at offset: Int) -> UInt32 {
         self[startIndex + offset..<startIndex + offset + 4].reduce(0) { $0 << 8 | UInt32($1) }
     }
