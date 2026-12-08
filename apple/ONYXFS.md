@@ -222,7 +222,8 @@ logic is testable with `swift test`.
 - `OnyxVolume: FSVolume` — read-only: activate (root item), lookup, enumerate
   directory (with attributes), get attributes, read, open/close, statfs
   (`volumeStatistics` from the volume object), path conf, capabilities
-  (case-insensitive, case-preserving, 64-bit ids, no hard links/symlinks/xattrs writes), write
+  (case-insensitive, case-preserving, 64-bit ids, no hard links or symlinks;
+  extended attributes kept on this Mac, under "Writes"), write
   operations → `EROFS`. macOS 27's data cache handler: grant `readCache` for
   files so the kernel caches pages. Items: `OnyxItem: FSItem` carrying the
   NodeTable id. Owner = the mounting user; modes 0555/0444.
@@ -545,12 +546,59 @@ called "Collections (Onyx)".
   has arrived by then. Finder writes no `.DS_Store` to a volume that is not
   local once `DSDontWriteNetworkStores` is set (com.apple.desktopservices)
   and Finder has been relaunched; this volume is not local.
-- **Extended attributes** never leave this Mac. The engine can keep them
-  per item (LocalStore), but FSKit never asks it to: OnyxVolume's
-  `supportedXattrNames` answers `[]`, which FSKit takes as "limited"
-  support with no names. So macOS keeps them the way it does on a FAT disk,
-  in `._` AppleDouble files (the root's in `._.`). Those files are
-  local-only names, stored in the same LocalStore.
+- **Extended attributes** (Finder info and tags, quarantine, provenance,
+  resource forks) never leave this Mac. The engine keeps every one of every
+  item in the LocalStore, by the item's path as the volume compares names
+  (any case, any Unicode form, without the spaces the server trims), up to
+  8 MiB each: E2BIG past that, ENOATTR for one that is not there. Finder
+  info is 32 bytes (ERANGE otherwise), and only zeros is none, as on APFS.
+  An item renamed over another brings its own and the other's go, as
+  rename(2) has it. A new item starts with none, and a new folder with
+  none for anything in it, whatever an item deleted on the web left at its
+  path. Set to what it already is, an attribute writes nothing.
+- OnyxVolume must not implement `supportedXattrNames`. A volume that does
+  has "limited" support: FSKit hands the kernel every name it does not
+  list, and the kernel keeps those in a `._` AppleDouble file beside the
+  item, as on a FAT disk. An older onyxfs answered `[]`, so every attribute
+  of every file copied on went to a `._` file (the root's in `._.`), 4 KB
+  and several writes for each, and the engine never saw any of them —
+  a zip's quarantine among them, which the unzip fallback (`failedUnzip`)
+  goes by. The LocalStore takes in what those files held as it opens: each
+  becomes its item's attributes and goes, as dot_clean(1) merges them (an
+  attribute the item already has is the newer, and stays), and
+  `index.json` is written once with the result. A `._` file that is not
+  AppleDouble, or names more bytes than it holds (as a crafted one from an
+  archive could), is left as it is. That is once for a store: its index
+  says it is done (`keepsAttributes`), and after that only a `._` file
+  made since — in the log, as an older onyxfs run meanwhile would leave
+  it — is looked at, not every one at every mount. An index from before
+  has its attributes by the path as it was named; they are made keys then
+  too.
+- What that costs (AttributeCostTests and LocalStoreBenchTests, release,
+  an M5 Max with other work running). Finder copying 2,000 files with
+  three attributes each spent 1.46 s in the engine through `._` files and
+  0.43 s with the volume's own (0.37 s with no attributes at all), and
+  leaves one file of 1.1 MB in the store where the `._` files were 2,002
+  of 8.4 MB. The mount that takes in a store from before pays once: 0.2 s
+  for 3,000 `._` files, 0.8 s for 10,000. Kept in the index, attributes
+  cost every mount after that: 10,000 items with four each open in 52 ms
+  holding 13 MB, where 10,000 `._` entries with nothing else open in
+  17 ms holding 4 MB — but the `._` files' 40 MB are gone from the disk.
+  Once that is done, an open looks at no `._` file but those its log made
+  since, and costs what the same index cost before; finding an
+  attribute's key costs a rename or a delete about 2 µs.
+- On a mounted disk (a dev build of each, its bridge a stand-in, the same
+  folders): every attribute query is a call into the extension, some
+  55 µs — what a lookup of a name that is not there costs, FSKit's own
+  round trip. With `._` files the kernel answered most of them itself,
+  from its cache of the `._` names it had not found. So a Finder-style
+  listing of 1,000 files (getattrlistbulk with Finder info) takes 100 ms
+  where it took 47, and Finder info or the attribute names of 1,000 items
+  one by one 55 ms where they took 1.5. Copying 200 files with attributes
+  onto it takes 1.8 s where it took 3.0. An older onyxfs mounting the
+  store later sees none of the attributes (it looks in `._` files) but
+  keeps them, and the `._` files it writes are taken in when this one
+  mounts it again (tried both ways).
 - **How the LocalStore is written.** Each drive's is in the extension's
   container (`Application Support/onyxfs/<drive id>/local/`): `index.json`
   (every local item's path, blob and date, and any item's attributes), the
@@ -829,11 +877,15 @@ letter in the logo's cyan.
 - **The extension** fetches it as it connects, before the volume is handed to
   FSKit (EngineFactory). `LocalStore.placeVolumeIcon` puts it where macOS
   looks for a disk's own icon: `/.VolumeIcon.icns`, plus Finder's
-  custom-icon flag (kHasCustomIcon) in the root's Finder info. The root's
-  Finder info lives in `/._.`, since this volume's attributes are AppleDouble
-  (above). A new `._.` is byte for byte the kernel's own layout, and an
-  existing one only has the flag set. Both are local-only names: never
-  uploaded, never listed by the bridge, hidden in Finder.
+  custom-icon flag (kHasCustomIcon, 0x0400) in the root's Finder info. That
+  is the `com.apple.FinderInfo` attribute of `/`, which the kernel asks the
+  volume for (above): 32 bytes, Finder's flags big-endian at offset 8. Only
+  the flag is set; whatever else Finder keeps there stays. An older onyxfs
+  put the flag in the root's `._.`, where the kernel looked while this
+  volume's attributes were AppleDouble; the store takes that in as the
+  root's Finder info, so a disk keeps its icon across the update. The icon
+  file is a local-only name: never uploaded, never listed by the bridge,
+  hidden in Finder.
 - **The person's icon wins.** The store remembers the SHA-256 of the icon it
   placed. An icon at the root with other bytes is the person's (Get Info ›
   paste) and is never replaced. One that is removed comes back at the next
