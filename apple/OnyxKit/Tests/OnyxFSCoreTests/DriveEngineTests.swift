@@ -1612,6 +1612,26 @@ private actor Heard {
         #expect(try await engine.lookup("Cuts", in: DriveEngine.rootID).id == folder.id)
     }
 
+    /// A rename into a folder does not wait for folders being made elsewhere
+    /// in it: Finder's New Folder at the top of a drive during a big copy.
+    @Test func aRenameElsewhereDoesNotWait() async throws {
+        let bridge = FakeBridge()
+        await bridge.addFile("/a.txt", Data("a".utf8))
+        let engine = try await makeEngine(bridge)
+        let file = try await engine.lookup("a.txt", in: DriveEngine.rootID)
+        let parent = try await engine.create("A", in: DriveEngine.rootID, isDirectory: true)
+        #expect(try await eventually { await made(bridge) == ["mkdir /A"] })
+        await bridge.holdNextMkdir()
+        _ = try await engine.create("B", in: parent.id, isDirectory: true)
+        #expect(try await eventually { await bridge.isHoldingMkdir() })
+        _ = try await engine.rename(file.id, from: DriveEngine.rootID, name: "a.txt",
+                                    to: DriveEngine.rootID, newName: "b.txt", replacing: nil)
+        #expect(await made(bridge) == ["mkdir /A", "rename /a.txt -> /b.txt"])
+        await bridge.releaseMkdir()
+        try await engine.synchronize()
+        #expect(await made(bridge).last == "mkdir /A/B")
+    }
+
     /// A file copied in goes once the server has the folder it is in; a
     /// folder made in one, once that is there.
     @Test func whatGoesInsideWaitsForTheFolder() async throws {

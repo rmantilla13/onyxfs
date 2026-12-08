@@ -464,8 +464,13 @@ public actor DriveEngine {
         }
         // A folder made here, or anything in one or going into one, moves
         // once the server has it — and what is being made inside a folder
-        // moving, before it moves.
-        if !makes.isEmpty, let node = nodes[id], let to = nodes[newDirectory] { try await madeFirst([node.path, to.path]) }
+        // moving, or one moved over, before it moves. Nothing else being made
+        // in the folder it goes to is waited for: a rename at the top of a
+        // drive during a big copy goes at once.
+        if !makes.isEmpty, let node = nodes[id], let to = nodes[newDirectory] {
+            try await madeFirst([node.path, Self.join(to.path, Self.stored(asked))])
+            if !makes.isEmpty, let to = nodes[newDirectory] { try await madeFirst([to.path], under: false) }
+        }
         guard let node = nodes[id] else { throw VolumeError.posix(ESTALE) }
         let from = try folder(directory), to = try folder(newDirectory)
         try await ensureListed(to.id)
