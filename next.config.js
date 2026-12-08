@@ -3,12 +3,6 @@ const nextConfig = {
   experimental: {
     // sharp is a native module (libvips). Load it at runtime; never bundle it.
     serverComponentsExternalPackages: ['sharp'],
-    // The thumbnail worker shells out to the ffmpeg-static binary through a
-    // runtime path string, which Next's file tracing cannot see. Name it
-    // explicitly or the deployed function is missing the binary.
-    outputFileTracingIncludes: {
-      '/api/files/thumbs': ['./node_modules/ffmpeg-static/ffmpeg'],
-    },
   },
   images: {
     remotePatterns: [
@@ -17,6 +11,16 @@ const nextConfig = {
       { protocol: 'https', hostname: '**.r2.cloudflarestorage.com' },
       { protocol: 'https', hostname: '**.digitaloceanspaces.com' },
     ],
+  },
+  // OAuth discovery for MCP clients (lib/oauth.js) lives at fixed
+  // /.well-known paths — some clients append the resource's path to them.
+  async rewrites() {
+    return [
+      { source: '/.well-known/oauth-protected-resource/:rest*', destination: '/api/oauth/resource' },
+      { source: '/.well-known/oauth-protected-resource', destination: '/api/oauth/resource' },
+      { source: '/.well-known/oauth-authorization-server/:rest*', destination: '/api/oauth/server' },
+      { source: '/.well-known/oauth-authorization-server', destination: '/api/oauth/server' },
+    ];
   },
   async headers() {
     // Conservative baseline. The full script/style CSP is deliberately not

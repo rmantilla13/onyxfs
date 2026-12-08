@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
+import dynamic from 'next/dynamic';
 import ProfileMenu from '@/app/components/ProfileMenu';
 import BrandLogo from '@/app/components/BrandLogo';
 import ShortcutsDialog from '@/app/components/ShortcutsDialog';
@@ -11,6 +12,10 @@ import Icon from '@/app/components/ui/Icon';
 import useMacApp from '@/app/components/useMacApp';
 import useMacBar from '@/app/components/mac/useMacBar';
 import FinderMenu from '@/app/components/mac/FinderMenu';
+
+// The screen saver picker and the savers it previews, fetched on first
+// opening: the bar is on every page, and almost none of them opens it.
+const ScreensaverDialog = dynamic(() => import('@/app/components/screensaver/ScreensaverDialog'), { ssr: false });
 
 /**
  * The bar across the top: the mark, one search box, and the account menu.
@@ -32,10 +37,11 @@ import FinderMenu from '@/app/components/mac/FinderMenu';
  * (clearing the traffic lights, the title bar's height) is CSS, keyed on
  * html[data-mac-app], which the app sets before the page paints.
  */
-export default function TopNav({ brandName, logo, email, isAdmin, build, filespaces = [], avatarUrl = null }) {
+export default function TopNav({ brandName, logo, email, isAdmin, build, filespaces = [], library = null, avatarUrl = null }) {
   const [palette, setPalette] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState('');
   const [shortcuts, setShortcuts] = useState(false);
+  const [saverPicker, setSaverPicker] = useState(false);
   // The modifier is the platform's, which the server cannot know: render ⌘
   // and correct it after mount.
   const [mod, setMod] = useState('⌘');
@@ -91,34 +97,39 @@ export default function TopNav({ brandName, logo, email, isAdmin, build, filespa
             </button>
           </div>
         )}
-        <Link href="/files" className="topnav-brand" title="All files">
+        <Link href="/files" className="topnav-brand" title={library === false ? 'Files' : 'All files'}>
           <BrandLogo logo={logo} name={brandName} withName height={22} />
         </Link>
 
         <button type="button" className="topnav-search" onClick={() => setPalette(true)} aria-label="Search and commands" aria-keyshortcuts="Meta+K Control+K">
-          <Icon name="search" size={15} />
+          <Icon name="search" size={16} />
           <span className="topnav-search-text">Search files, folders, drives…</span>
           <kbd className="topnav-search-kbd">{mod}K</kbd>
         </button>
 
         {offerMacApp && (
-          <Link href="/download" className="btn btn-sm topnav-get-app" title="Download the Mac app">
+          <Link href="/download" className="btn btn-sm btn-glass topnav-get-app" title="Download the Mac app">
             <Icon name="download" size={14} />
             Mac app
           </Link>
         )}
         {mac.inApp && mac.hasBar && <FinderMenu mac={mac} />}
-        <ProfileMenu email={email} isAdmin={isAdmin} build={build} avatarUrl={avatarUrl} onShortcuts={() => setShortcuts(true)} inApp={inApp} />
+        <ProfileMenu email={email} isAdmin={isAdmin} build={build} avatarUrl={avatarUrl} onShortcuts={() => setShortcuts(true)} onScreensaver={() => setSaverPicker(true)} inApp={inApp} />
       </div>
       <CommandPalette
         open={palette}
         onClose={closePalette}
         initialQuery={paletteQuery}
         drives={filespaces}
+        library={library}
         isAdmin={isAdmin}
         onShortcuts={() => setShortcuts(true)}
+        onScreensaver={() => setSaverPicker(true)}
       />
       <ShortcutsDialog open={shortcuts} onClose={() => setShortcuts(false)} />
+      {saverPicker && (
+        <ScreensaverDialog open onClose={() => setSaverPicker(false)} logo={logo} brandName={brandName} drives={filespaces} library={library} />
+      )}
     </header>
   );
 }

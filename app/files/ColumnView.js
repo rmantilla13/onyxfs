@@ -6,10 +6,12 @@ import FolderGlyph from '@/app/components/ui/FolderGlyph';
 import { Thumb } from '@/app/components/ui/FileCard';
 import { FieldLine, When, fieldValue } from '@/app/components/ui/FieldValue';
 import Icon from '@/app/components/ui/Icon';
+import OfflineMark from '@/app/components/ui/OfflineMark';
 import { fileKey, folderKey } from '@/lib/selection';
 import { overlaps } from '@/lib/marquee';
 import { baseName } from '@/lib/folder-ops';
 import { kindLabel } from '@/lib/file-info';
+import { whenCreated, whenModified } from '@/lib/file-dates';
 import { MAX_TILES } from './FolderItems';
 
 /**
@@ -48,6 +50,7 @@ function RowIcon({ file, labelFor }) {
 /** A column that is a way there, not the open folder: plain buttons. */
 const PathColumn = memo(function PathColumn({
   path, rootName, folders, files, more, openChild, onNavigate, onOpenFolder, onOpenFile, canWrite, onDrop, labelFor, width,
+  keptFolder, keptFile,
 }) {
   const title = path ? baseName(path) : rootName;
   return (
@@ -67,6 +70,7 @@ const PathColumn = memo(function PathColumn({
             >
               <RowIcon />
               <span className="col-name truncate">{f.name}</span>
+              {keptFolder?.(f.folder) && <OfflineMark size={12} />}
               <Icon name="chevron-right" size={14} className="col-chevron" />
             </button>
           </FolderDrop>
@@ -85,6 +89,7 @@ const PathColumn = memo(function PathColumn({
           >
             <RowIcon file={f} labelFor={labelFor} />
             <span className="col-name truncate">{f.name}</span>
+            {keptFile?.(f) && <OfflineMark size={12} />}
           </button>
         );
       })}
@@ -103,8 +108,10 @@ function Details({ file, fields, rootName, labelFor, onOpenFile, width }) {
     ['Size', fieldValue(file, { key: 'size' })],
     ['Dimensions', md.width && md.height ? `${md.width} × ${md.height}` : ''],
     ['Duration', fieldValue(file, { key: 'duration' })],
-    ['Created', file.createdAt ? <When at={file.createdAt} /> : ''],
-    ['Modified', file.updatedAt ? <When at={file.updatedAt} /> : ''],
+    ['Created', whenCreated(file) ? <When at={whenCreated(file)} /> : ''],
+    // When it came, where Created is the file's own date and so says otherwise.
+    ['Added', file.fileCreatedAt && file.createdAt ? <When at={file.createdAt} /> : ''],
+    ['Modified', whenModified(file) ? <When at={whenModified(file)} /> : ''],
     ['Created by', file.createdBy || ''],
     ['Folder', file.folder || rootName],
   ].filter(([, v]) => v);
@@ -136,6 +143,7 @@ function ColumnView({
   loadColumn, columnKey, matches,
   onNavigate, onOpenFolder, onGoUp, onOpenFile,
   canWrite, onDrop, labelFor, badgesFor, onMissingThumb, fields, cardSize = 'm', emptyText = 'Nothing here',
+  keptFolder, keptFile,
 }) {
   const width = COL_W[cardSize] || COL_W.m;
   const box = useRef(null);
@@ -326,6 +334,8 @@ function ColumnView({
             onDrop={onDrop}
             labelFor={labelFor}
             width={width}
+            keptFolder={keptFolder}
+            keptFile={keptFile}
           />
         );
       })}
@@ -355,10 +365,11 @@ function ColumnView({
                 onDoubleClick={(e) => handlers.dblclick(e, key)}
                 onKeyDown={(e) => keyDown(e, key, true)}
                 draggable={canWrite}
-                onDragStart={canWrite ? (e) => startFolderDrag(e, f.folder) : undefined}
+                onDragStart={canWrite ? (e) => (handlers.dragFolder ? handlers.dragFolder(e, key) : startFolderDrag(e, f.folder)) : undefined}
               >
                 <RowIcon />
                 <span className="col-name truncate">{f.name}</span>
+                {keptFolder?.(f.folder) && <OfflineMark size={12} />}
                 <Icon name="chevron-right" size={14} className="col-chevron" />
               </div>
             </FolderDrop>
@@ -409,6 +420,8 @@ function ColumnView({
             onDrop={onDrop}
             labelFor={labelFor}
             width={width}
+            keptFolder={keptFolder}
+            keptFile={keptFile}
           />
         );
       })()}

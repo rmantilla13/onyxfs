@@ -11,7 +11,7 @@
 -- library indexes the app builds CONCURRENTLY appear here in the plain form,
 -- which on a fresh database is instant.
 --
--- Statements: 127
+-- Statements: 167
 
 CREATE TABLE IF NOT EXISTS "user" (
   id              TEXT PRIMARY KEY,
@@ -208,6 +208,12 @@ ALTER TABLE files ADD COLUMN IF NOT EXISTS thumb_status TEXT;
 
 CREATE INDEX IF NOT EXISTS brand_files_thumb_status_idx ON files (thumb_status);
 
+ALTER TABLE files ADD COLUMN IF NOT EXISTS preview_tries INT DEFAULT 0;
+
+ALTER TABLE files ADD COLUMN IF NOT EXISTS preview_tried_at BIGINT;
+
+ALTER TABLE files ADD COLUMN IF NOT EXISTS preview_error TEXT;
+
 CREATE INDEX IF NOT EXISTS brand_files_kind_idx ON files (kind);
 
 ALTER TABLE files ADD COLUMN IF NOT EXISTS metadata JSONB DEFAULT '{}'::jsonb;
@@ -248,6 +254,10 @@ ALTER TABLE files ADD COLUMN IF NOT EXISTS review_status TEXT;
 
 ALTER TABLE files ADD COLUMN IF NOT EXISTS open_comments INT NOT NULL DEFAULT 0;
 
+ALTER TABLE files ADD COLUMN IF NOT EXISTS file_created_at BIGINT;
+
+ALTER TABLE files ADD COLUMN IF NOT EXISTS file_modified_at BIGINT;
+
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 CREATE INDEX IF NOT EXISTS files_folder_created_idx ON files (folder, created_at, id) WHERE deleted_at IS NULL;
@@ -258,6 +268,10 @@ CREATE INDEX IF NOT EXISTS files_folder_size_idx ON files (folder, (coalesce(siz
 
 CREATE INDEX IF NOT EXISTS files_folder_updated_idx ON files (folder, updated_at, id) WHERE deleted_at IS NULL;
 
+CREATE INDEX IF NOT EXISTS files_folder_modified_idx ON files (folder, (coalesce(file_modified_at, updated_at)), id) WHERE deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS files_folder_file_created_idx ON files (folder, (coalesce(file_created_at, created_at)), id) WHERE deleted_at IS NULL;
+
 CREATE INDEX IF NOT EXISTS files_folder_mime_idx ON files (folder, (coalesce(mime, '')), id) WHERE deleted_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS files_live_key_idx ON files (storage_key text_pattern_ops) INCLUDE (size) WHERE deleted_at IS NULL;
@@ -265,6 +279,16 @@ CREATE INDEX IF NOT EXISTS files_live_key_idx ON files (storage_key text_pattern
 CREATE INDEX IF NOT EXISTS files_name_trgm_idx ON files USING GIN (name gin_trgm_ops) WHERE deleted_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS files_created_by_size_idx ON files (created_by, size) WHERE deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS files_unmoved_trash_idx ON files (storage_key) WHERE deleted_at IS NOT NULL AND trash_key IS NULL;
+
+CREATE INDEX IF NOT EXISTS files_trash_key_idx ON files (trash_key) WHERE trash_key IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS files_trashed_idx ON files (deleted_at DESC, id DESC) WHERE deleted_at IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS files_filmstrip_key_idx ON files (filmstrip_key) WHERE filmstrip_key IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS files_poster_queue_idx ON files (created_at DESC) WHERE deleted_at IS NULL AND storage = 's3' AND thumbnail_key IS NOT NULL AND poster_key IS NULL AND coalesce(kind, '') IN ('', 'other', 'image') AND (lower(coalesce(mime, '')) IN ('image/jpeg', 'image/png', 'image/webp', 'image/tiff', 'image/avif') OR name ~* '[.](jpe?g|png|webp|tiff?|avif)$') AND (size > 1572864 OR jsonb_typeof(metadata -> 'width') IS DISTINCT FROM 'number' OR jsonb_typeof(metadata -> 'height') IS DISTINCT FROM 'number' OR metadata -> 'width' <= '0' OR metadata -> 'height' <= '0' OR metadata -> 'width' > '2400' OR metadata -> 'height' > '2400');
 
 CREATE TABLE IF NOT EXISTS uploads (
   id           TEXT PRIMARY KEY,
@@ -307,6 +331,14 @@ CREATE TABLE IF NOT EXISTS file_tombstones (
 
 CREATE INDEX IF NOT EXISTS file_tombstones_seq_idx ON file_tombstones (seq);
 
+CREATE TABLE IF NOT EXISTS change_marks (
+  at   TIMESTAMPTZ NOT NULL,
+  seq  BIGINT NOT NULL,
+  next_xid BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS change_marks_at_idx ON change_marks (at);
+
 CREATE TABLE IF NOT EXISTS folders (name TEXT PRIMARY KEY, created_at BIGINT NOT NULL);
 
 ALTER TABLE folders ADD COLUMN IF NOT EXISTS parent TEXT DEFAULT '';
@@ -326,6 +358,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS folders_scope_name_idx ON folders ((COALESCE(f
 ALTER TABLE folders DROP CONSTRAINT IF EXISTS folders_pkey;
 
 ALTER TABLE folders ALTER COLUMN name SET NOT NULL;
+
+ALTER TABLE folders ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+ALTER TABLE folders ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+CREATE TABLE IF NOT EXISTS folder_move_copies (
+  to_key   TEXT PRIMARY KEY,
+  from_key TEXT NOT NULL,
+  noted_at BIGINT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS file_shares (
   token TEXT PRIMARY KEY,
@@ -359,6 +401,22 @@ ALTER TABLE file_shares ADD COLUMN IF NOT EXISTS pw_failures INT NOT NULL DEFAUL
 ALTER TABLE file_shares ADD COLUMN IF NOT EXISTS pw_locked_until BIGINT;
 
 CREATE INDEX IF NOT EXISTS file_shares_created_by_idx ON file_shares (created_by);
+
+ALTER TABLE file_shares ADD COLUMN IF NOT EXISTS review TEXT;
+
+ALTER TABLE file_shares ADD COLUMN IF NOT EXISTS downloads BOOLEAN NOT NULL DEFAULT true;
+
+ALTER TABLE file_shares ADD COLUMN IF NOT EXISTS look JSONB;
+
+CREATE TABLE IF NOT EXISTS share_templates (
+  id         TEXT PRIMARY KEY,
+  owner      TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  settings   JSONB NOT NULL,
+  created_at BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS share_templates_owner_idx ON share_templates (owner, created_at);
 
 CREATE SEQUENCE IF NOT EXISTS review_change_seq;
 
@@ -397,6 +455,8 @@ CREATE INDEX IF NOT EXISTS review_comments_parent_idx ON review_comments (parent
 
 CREATE INDEX IF NOT EXISTS review_comments_stack_idx ON review_comments (stack_id) WHERE stack_id IS NOT NULL;
 
+CREATE INDEX IF NOT EXISTS review_comments_share_idx ON review_comments (share_token, created_at) WHERE share_token IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS review_decisions (
   file_id     TEXT NOT NULL,
   reviewer    TEXT NOT NULL,
@@ -407,6 +467,8 @@ CREATE TABLE IF NOT EXISTS review_decisions (
   seq         BIGINT NOT NULL DEFAULT nextval('review_change_seq'),
   PRIMARY KEY (file_id, reviewer)
 );
+
+ALTER TABLE review_decisions ADD COLUMN IF NOT EXISTS reviewer_name TEXT;
 
 CREATE TABLE IF NOT EXISTS review_watchers (
   file_id         TEXT NOT NULL,
@@ -460,6 +522,29 @@ CREATE TABLE IF NOT EXISTS saved_views (
 );
 
 CREATE INDEX IF NOT EXISTS saved_views_owner_idx ON saved_views (owner_email, created_at);
+
+CREATE TABLE IF NOT EXISTS folder_stars (
+  owner_email TEXT NOT NULL,
+  drive_id    TEXT NOT NULL DEFAULT '',
+  folder      TEXT NOT NULL,
+  created_at  BIGINT NOT NULL,
+  PRIMARY KEY (owner_email, drive_id, folder)
+);
+
+CREATE INDEX IF NOT EXISTS folder_stars_path_idx ON folder_stars (drive_id, folder);
+
+CREATE TABLE IF NOT EXISTS collections (
+  id          TEXT PRIMARY KEY,
+  drive_id    TEXT NOT NULL DEFAULT '',
+  name        TEXT NOT NULL,
+  match       TEXT NOT NULL DEFAULT 'all',
+  rules       JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_by  TEXT,
+  created_at  BIGINT NOT NULL,
+  updated_at  BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS collections_drive_idx ON collections (drive_id, name);
 
 CREATE TABLE IF NOT EXISTS folder_access (
   folder TEXT NOT NULL,
@@ -524,6 +609,50 @@ ALTER TABLE filespaces ADD COLUMN IF NOT EXISTS ai_allowed BOOLEAN NOT NULL DEFA
 
 ALTER TABLE filespaces ADD COLUMN IF NOT EXISTS share_kinds TEXT;
 
+CREATE TABLE IF NOT EXISTS proxies (
+  file_id         TEXT PRIMARY KEY,
+  status          TEXT NOT NULL DEFAULT 'queued',
+  proxy_key       TEXT,
+  source_key      TEXT,
+  width           INT,
+  height          INT,
+  size            BIGINT,
+  duration        REAL,
+  progress        REAL,
+  error           TEXT,
+  requested_by    TEXT,
+  requested_at    TIMESTAMPTZ,
+  claimed_by      TEXT,
+  claimed_device  TEXT,
+  lease_until     TIMESTAMPTZ,
+  finished_at     TIMESTAMPTZ,
+  updated_at      TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS proxies_queue_idx ON proxies (requested_at) WHERE status IN ('queued', 'working');
+
+CREATE TABLE IF NOT EXISTS storage_prices (
+  account        TEXT PRIMARY KEY,
+  rate           NUMERIC NOT NULL,
+  unit           TEXT NOT NULL,
+  base           INT NOT NULL,
+  free_bytes     BIGINT NOT NULL DEFAULT 0,
+  minimum_bytes  BIGINT NOT NULL DEFAULT 0,
+  fee            NUMERIC NOT NULL DEFAULT 0,
+  note           TEXT,
+  set_at         BIGINT NOT NULL,
+  set_by         TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sign_in_passwords (
+  email         TEXT PRIMARY KEY,
+  password_hash TEXT NOT NULL,
+  set_at        BIGINT NOT NULL,
+  set_by        TEXT,
+  failures      INT NOT NULL DEFAULT 0,
+  locked_until  BIGINT
+);
+
 CREATE TABLE IF NOT EXISTS desktop_auth_codes (
   code TEXT PRIMARY KEY,
   email TEXT NOT NULL,
@@ -550,3 +679,24 @@ CREATE TABLE IF NOT EXISTS desktop_tokens (
 );
 
 CREATE INDEX IF NOT EXISTS desktop_tokens_email_idx ON desktop_tokens (email);
+
+ALTER TABLE desktop_auth_codes ADD COLUMN IF NOT EXISTS client_id TEXT;
+
+ALTER TABLE desktop_auth_codes ADD COLUMN IF NOT EXISTS redirect_uri TEXT;
+
+ALTER TABLE desktop_auth_codes ADD COLUMN IF NOT EXISTS scope TEXT;
+
+ALTER TABLE desktop_auth_codes ADD COLUMN IF NOT EXISTS drive_ids TEXT;
+
+ALTER TABLE desktop_tokens ADD COLUMN IF NOT EXISTS scope TEXT;
+
+ALTER TABLE desktop_tokens ADD COLUMN IF NOT EXISTS drive_ids TEXT;
+
+CREATE TABLE IF NOT EXISTS oauth_clients (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  redirect_uris JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at BIGINT NOT NULL
+);
+
+ALTER TABLE oauth_clients ADD COLUMN IF NOT EXISTS allowed_at BIGINT;

@@ -114,6 +114,20 @@ struct MirrorIndexTests {
         #expect(index.folderCount == 4)
     }
 
+    /// A folder shown under a name of its own keeps the server's, which its
+    /// write routes take (DriveWriter.serverFolder); one shown as the server
+    /// names it has nothing extra.
+    @Test func aNumberedFolderKeepsTheServersPath() {
+        let index = MirrorIndex(replica([
+            item("a", "a.png", in: "Brand/Logos"),
+            item("b", "b.png", in: "brand/logos"),
+        ]))
+        #expect(index.entry(at: "brand (2)")?.apiPath == "brand")
+        #expect(index.entry(at: "brand (2)/logos")?.apiPath == "brand/logos")
+        #expect(index.entry(at: "Brand")?.serverPath == nil)
+        #expect(index.entry(at: "Brand/Logos")?.apiPath == "Brand/Logos")
+    }
+
     @Test func aNewFolderNeverTakesTheNameOfOneThatWasThere() {
         // "PHOTOS" sorts before "Photos" byte for byte, and its file is
         // older (moved in from elsewhere). Neither matters: Photos was here
@@ -295,9 +309,38 @@ struct MirrorIndexTests {
         #expect(index.file(id: "none")?.modified == fallback)
         #expect(index.entry(at: "A")?.modified == ms(9_000), "the newest file at any depth")
         #expect(index.entry(at: "A/B")?.modified == ms(9_000))
-        #expect(index.entry(at: "Empty")?.modified == fallback)
+        // Nothing beneath it to date it by: its parent's date, not the
+        // fallback, which Finder shows as the last day of 1969.
+        #expect(index.entry(at: "Empty")?.modified == ms(9_000))
         #expect(index.entry(at: "D")?.modified == fallback)
         #expect(index.entry(at: "")?.modified == ms(9_000))
+    }
+
+    @Test func aFilesOwnDatesAreWhatFinderShows() throws {
+        var shot = item("shot", "shot.jpg", in: "A", created: 50_000, updated: 60_000)
+        shot.fileCreatedAt = EpochMillis(1_000)   // taken years before it was added
+        shot.fileModifiedAt = EpochMillis(2_000)
+        let plain = item("plain", "plain.jpg", in: "A", created: 40_000, updated: 45_000)
+        let index = MirrorIndex(replica([shot, plain]))
+        let ms = { (v: Int64) in EpochMillis(v).date }
+
+        let own = try #require(index.file(id: "shot"))
+        #expect(own.modified == ms(2_000) && own.created == ms(1_000), "the file's own dates")
+        #expect(own.changed == ms(60_000), "when its row changed here, for what waits on the mirror")
+        let rows = try #require(index.file(id: "plain"))
+        #expect(rows.modified == ms(45_000) && rows.created == ms(40_000) && rows.changed == ms(45_000),
+                "without its own, the row's")
+        // A folder is as new as the newest change beneath it, not the
+        // newest file's own date, which can be years back.
+        #expect(index.entry(at: "A")?.modified == ms(60_000))
+    }
+
+    @Test func aReplicaSavedBeforeOwnDatesStillDecodes() throws {
+        // A replica written by an older build has no fileCreatedAt or
+        // fileModifiedAt: they read as nil, and the row's dates stand in.
+        let json = #"{ "id": "f", "name": "a.png", "folder": "", "mime": null, "size": 1, "version": 1, "contentHash": null, "createdAt": 5, "updatedAt": 6 }"#
+        let file = try JSONDecoder().decode(ReplicaFile.self, from: Data(json.utf8))
+        #expect(file.fileCreatedAt == nil && file.fileModifiedAt == nil && file.updatedAt == EpochMillis(6))
     }
 
     @Test func etagsSizesAndTypesComeFromTheFile() throws {
@@ -395,6 +438,8 @@ private final class MirrorStubServer: @unchecked Sendable {
     private var linkDelay: TimeInterval = 0
     private var refusal: (status: Int, body: String)?
     private var log: [URL] = []
+    /// Pages sent without their folder list: asked for under its own tag.
+    private var leftOut = 0
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var servers: [String: MirrorStubServer] = [:]
@@ -417,6 +462,13 @@ private final class MirrorStubServer: @unchecked Sendable {
     }
     var requests: [URL] { lock.withLock { log } }
     func requests(to path: String) -> [URL] { requests.filter { $0.path == path } }
+    var foldersLeftOut: Int { lock.withLock { leftOut } }
+    /// A parameter of the last delta request.
+    func lastDelta(_ name: String) -> String? {
+        requests(to: "/api/files/delta").last.flatMap {
+            URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == name }?.value
+        }
+    }
 
     func respond(to url: URL) -> (status: Int, body: Data, delay: TimeInterval) {
         lock.withLock {
@@ -426,6 +478,15 @@ private final class MirrorStubServer: @unchecked Sendable {
                 if let refusal { return (refusal.status, Data(refusal.body.utf8), delay) }
                 let cursor = query.first { $0.name == "cursor" }.flatMap { Int64($0.value ?? "") } ?? -1
                 guard let page = pages[cursor] else { return (500, Data(#"{"error":"no page"}"#.utf8), delay) }
+                // As the server does: the list left out when the tag sent
+                // back is still its tag (lib/sync-scope.js foldersTag).
+                let held = query.first { $0.name == "foldersTag" }?.value
+                if let tag = page.foldersTag, held == tag {
+                    leftOut += 1
+                    let lean = DeltaPage(changed: page.changed, deleted: page.deleted, cursor: page.cursor, done: page.done,
+                                         scope: page.scope, folders: nil, foldersTag: tag)
+                    return (200, try! JSONEncoder().encode(lean), delay)
+                }
                 return (200, try! JSONEncoder().encode(page), delay)
             }
             let prefix = "/api/space/files/"
@@ -485,9 +546,9 @@ private struct MirrorStubbedAPI {
 }
 
 private func page(_ changed: [FileItem], deleted: [String] = [], cursor: Int64, done: Bool = true,
-                  scope: String? = "s1", folders: [String]? = []) -> DeltaPage {
+                  scope: String? = "s1", folders: [String]? = [], foldersTag: String? = nil) -> DeltaPage {
     DeltaPage(changed: changed, deleted: deleted.map { Tombstone(id: $0, seq: cursor) }, cursor: cursor,
-              done: done, scope: scope, folders: folders)
+              done: done, scope: scope, folders: folders, foldersTag: foldersTag)
 }
 
 private func temporaryDirectory() -> URL {
@@ -500,6 +561,29 @@ private final class TestClock: @unchecked Sendable {
     private var value = Date(timeIntervalSince1970: 1_000_000)
     var now: Date { lock.withLock { value } }
     func advance(_ seconds: TimeInterval) { lock.withLock { value += seconds } }
+}
+
+/// Polls until `condition` holds, for up to five seconds.
+private func until(_ condition: () -> Bool) async throws {
+    for _ in 0..<2500 {
+        if condition() { return }
+        try await Task.sleep(nanoseconds: 2_000_000)
+    }
+    struct TimedOut: Error {}
+    throw TimedOut()
+}
+
+/// The server's write routes, as far as a rename goes: made on the stub, so
+/// that the feed's next page has it.
+private struct RenamingRoutes: DriveWriteAPI {
+    let renamed: @Sendable (String, String) -> Void
+    func updateFile(id: String, name: String?, folder: String?, filespaceId: String?) async throws {
+        if let name { renamed(id, name) }
+    }
+    func deleteFile(id: String) async throws {}
+    func createFolder(path: String, filespaceId: String?) async throws {}
+    func moveFolder(from: String, to: String, filespaceId: String?) async throws {}
+    func deleteFolder(path: String, filespaceId: String?) async throws {}
 }
 
 /// What a sync threw, or nil.
@@ -1102,6 +1186,74 @@ struct DriveMirrorTests {
         #expect(last == "30")
     }
 
+    /// A drive's folders come with every pass (`folders=1`), and on a quiet
+    /// pass they were most of what came. The mirror sends back the tag the
+    /// list came with; while the list is the same the server leaves it out,
+    /// and the mirror goes on with the one it has — kept on disk with its
+    /// tag, so a relaunch sends it too.
+    @Test func anUnchangedFolderListIsNotSentAgain() async throws {
+        let stub = try MirrorStubbedAPI()
+        defer { stub.tearDown() }
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        stub.server.page(at: 0, page([item("a", "a.png")], cursor: 10, folders: ["Empty"], foldersTag: "t1"))
+        let mirror = DriveMirror(scope: .drive(id: "d1"), directory: dir, server: server,
+                                 account: "me@example.com", api: { stub.api })
+        _ = try await mirror.sync()
+        #expect(stub.server.lastDelta("foldersTag") == nil, "nothing held yet: the list is asked for whole")
+        #expect(stub.server.lastDelta("folders") == "1")
+        #expect(await mirror.index.entry(at: "Empty")?.isFolder == true)
+
+        // The same folders: the tag goes back, the list does not come, and
+        // the empty folder is still there.
+        stub.server.page(at: 10, page([], cursor: 10, folders: ["Empty"], foldersTag: "t1"))
+        #expect(try await mirror.sync().isEmpty)
+        #expect(stub.server.lastDelta("foldersTag") == "t1")
+        #expect(stub.server.foldersLeftOut == 1)
+        #expect(await mirror.index.entry(at: "Empty")?.isFolder == true)
+
+        // A folder made on the web: the list moved on, and comes whole.
+        stub.server.page(at: 10, page([], cursor: 10, folders: ["Empty", "New"], foldersTag: "t2"))
+        #expect(try await mirror.sync().updated == ["folder:New"])
+        #expect(stub.server.lastDelta("foldersTag") == "t1")
+        #expect(stub.server.foldersLeftOut == 1)
+
+        // Kept with the replica: a relaunch sends the tag it has, and keeps
+        // the list it read back.
+        let reopened = DriveMirror(scope: .drive(id: "d1"), directory: dir, server: server,
+                                   account: "me@example.com", api: { stub.api })
+        #expect(try await reopened.sync().isEmpty)
+        #expect(stub.server.lastDelta("foldersTag") == "t2")
+        #expect(stub.server.foldersLeftOut == 2)
+        #expect(await reopened.index.entry(at: "New")?.isFolder == true)
+    }
+
+    /// A fetch from the start — the access changed — holds no list yet, so
+    /// it asks for the list whole, whatever tag the tree still shown has.
+    @Test func aFetchFromTheStartAsksForTheFoldersWhole() async throws {
+        let stub = try MirrorStubbedAPI()
+        defer { stub.tearDown() }
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        stub.server.page(at: 0, page([item("a", "a.png")], cursor: 10, scope: "s1", folders: ["Empty"], foldersTag: "t1"))
+        let mirror = DriveMirror(scope: .drive(id: "d1"), directory: dir, server: server,
+                                 account: "me@example.com", api: { stub.api })
+        _ = try await mirror.sync()
+
+        // Joined another drive's worth of access: the scope moves, and the
+        // drive is fetched again beside the tree shown.
+        stub.server.page(at: 10, page([], cursor: 10, scope: "s2", folders: ["Empty"], foldersTag: "t1"))
+        stub.server.page(at: 0, page([item("a", "a.png")], cursor: 12, scope: "s2", folders: ["Empty"], foldersTag: "t1"))
+        _ = try await mirror.sync()
+        let fromTheStart = stub.server.requests(to: "/api/files/delta").last { url in
+            URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(URLQueryItem(name: "cursor", value: "0")) == true
+        }
+        let query = fromTheStart.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems } ?? []
+        #expect(!query.contains { $0.name == "foldersTag" }, "a fresh replica has no list to keep")
+        #expect(await mirror.index.entry(at: "Empty")?.isFolder == true)
+        #expect(await mirror.isAuthoritative)
+    }
+
     @Test func overlappingSyncsShareOnePass() async throws {
         let stub = try MirrorStubbedAPI()
         defer { stub.tearDown() }
@@ -1116,6 +1268,95 @@ struct DriveMirrorTests {
         let (one, two) = try await (first, second)
         #expect(one == two && one.updated == ["a"])
         #expect(stub.server.requests(to: "/api/files/delta").count == 1)
+    }
+
+    /// After a write the mirror needs a pass begun after it: one under way
+    /// may have asked the server before the write, and Finder's next listing,
+    /// read from it, undid the rename just made. A plain sync joins that pass;
+    /// syncAfterWrite waits it out and runs one more.
+    @Test func aSyncAfterAWriteIsAPassBegunAfterIt() async throws {
+        let stub = try MirrorStubbedAPI()
+        defer { stub.tearDown() }
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        stub.server.page(at: 0, page([item("a", "take.mov")], cursor: 5))
+        let mirror = DriveMirror(scope: .library, directory: dir, server: server,
+                                 account: "me@example.com", api: { stub.api })
+        _ = try await mirror.sync()
+        stub.server.page(at: 5, page([], cursor: 5))
+        stub.server.slow(0.3)
+        let tick = Task { try await mirror.sync() }
+        try await until { stub.server.requests(to: "/api/files/delta").count == 2 }
+        // Renamed on the server now, after the tick's pass asked.
+        stub.server.page(at: 5, page([item("a", "final.mov", version: 2)], cursor: 6))
+        stub.server.page(at: 6, page([], cursor: 6))
+        let joined = Task { try await mirror.sync() }
+        let after = try await mirror.syncAfterWrite()
+        #expect(try await joined.value.isEmpty, "a plain sync joined the pass under way")
+        #expect(try await tick.value.isEmpty)
+        #expect(after.updated == ["a"])
+        #expect(await mirror.index.entry(at: "final.mov")?.fileId == "a")
+        #expect(stub.server.requests(to: "/api/files/delta").count == 3)
+    }
+
+    /// A burst of writes, each asking for a pass after it — a Finder copy
+    /// making twenty folders while a pass is under way — share one more, not
+    /// one each. One asked for while that one is under way gets another.
+    @Test func writesInABurstShareOnePassMore() async throws {
+        let stub = try MirrorStubbedAPI()
+        defer { stub.tearDown() }
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        stub.server.page(at: 0, page([item("a", "a.png")], cursor: 5))
+        let mirror = DriveMirror(scope: .library, directory: dir, server: server,
+                                 account: "me@example.com", api: { stub.api })
+        _ = try await mirror.sync()
+        stub.server.page(at: 5, page([], cursor: 5))
+        stub.server.slow(0.2)
+        let asked = { stub.server.requests(to: "/api/files/delta").count }
+        let tick = Task { try await mirror.sync() }
+        try await until { asked() == 2 }
+        let writes = (0..<20).map { _ in Task { try await mirror.syncAfterWrite() } }
+        for write in writes { _ = try await write.value }
+        _ = try await tick.value
+        #expect(asked() == 3, "the pass under way, then one for all twenty")
+
+        let first = Task { try await mirror.syncAfterWrite() }
+        try await until { asked() == 4 }
+        _ = try await mirror.syncAfterWrite()
+        _ = try await first.value
+        #expect(asked() == 5)
+    }
+
+    /// The writer's rename, made while a sync was under way, is in the mirror
+    /// by the time the writer answers — so the bridge's next listing, read
+    /// from the mirror, has the new name. Joined to that sync, it had the old.
+    @Test func aRenameIsInTheMirrorOnceTheWriterAnswers() async throws {
+        let stub = try MirrorStubbedAPI()
+        defer { stub.tearDown() }
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        stub.server.page(at: 0, page([item("a", "take.mov")], cursor: 5))
+        let mirror = DriveMirror(scope: .library, directory: dir, server: server,
+                                 account: "me@example.com", api: { stub.api })
+        _ = try await mirror.sync()
+        stub.server.page(at: 5, page([], cursor: 5))
+        let feed = stub.server
+        let routes = RenamingRoutes { id, name in
+            // The server's rename, in its feed from the next cursor.
+            feed.page(at: 5, page([item(id, name, version: 2)], cursor: 6))
+            feed.page(at: 6, page([], cursor: 6))
+        }
+        let tree = MirrorTree(mirror: mirror, refresh: { _ = try? await mirror.syncAfterWrite() })
+        let writer = DriveWriter(scope: "library", filespaceId: nil, api: routes, tree: tree,
+                                 uploads: try UploadQueue(directory: scratch(), transport: FakeServer(), settle: 0))
+        stub.server.slow(0.3)
+        let tick = Task { try await mirror.sync() }
+        try await until { stub.server.requests(to: "/api/files/delta").count == 2 }
+        try await writer.rename(from: "/take.mov", to: "/final.mov", replace: false)
+        #expect(await tree.item(at: "/final.mov") == .file(id: "a"))
+        #expect(await tree.item(at: "/take.mov") == nil)
+        _ = try await tick.value
     }
 
     @Test func aFailedPassKeepsItsProgressAndReportsItLater() async throws {
@@ -1419,5 +1660,116 @@ struct DriveMirrorTests {
         #expect(try await mirror.contentURL(fileId: "a").absoluteString == "https://s3.test/a?sig=2")
         #expect(try await mirror.contentLink(fileId: "a").url.absoluteString == "https://s3.test/a?sig=2")
         #expect(stub.server.requests(to: "/api/space/files/a").count == 2)
+    }
+}
+
+// MARK: - Files' pictures
+
+/// What the thumbnail worker reads from a mirror: which files have a
+/// thumbnail. A thumbnail made later is news for the worker and nothing
+/// else — Finder's tree, the long-polls and the disk are left alone.
+struct DriveMirrorPreviewTests {
+    let server = URL(string: "https://www.onyxfs.io")!
+
+    private func pictured(_ file: FileItem) -> FileItem {
+        var file = file
+        file.thumbnailKey = "_thumbs/0f8fad5b-d9cb-469f-a165-70867728950e.webp"
+        file.thumbSizes = ["sm", "xs"]
+        return file
+    }
+
+    @Test func aThumbnailMadeLaterIsReportedButRebuildsNothing() async throws {
+        let stub = try MirrorStubbedAPI()
+        defer { stub.tearDown() }
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        stub.server.page(at: 0, page([item("a", "a.mov", mime: "video/quicktime")], cursor: 10))
+        let mirror = DriveMirror(scope: .drive(id: "d1"), directory: dir, server: server,
+                                 account: "me@example.com", api: { stub.api })
+        _ = try await mirror.sync()
+        #expect(await mirror.files(where: ThumbnailCandidate.lacksPreviews).map(\.id) == ["a"])
+        let revision = await mirror.revision
+
+        stub.server.page(at: 10, page([pictured(item("a", "a.mov", mime: "video/quicktime"))], cursor: 11))
+        let diff = try await mirror.sync()
+        #expect(diff.isEmpty && diff.previews == ["a"])
+        #expect(await mirror.revision == revision, "nothing Finder shows changed")
+        #expect(await mirror.files(where: ThumbnailCandidate.lacksPreviews).isEmpty)
+        #expect(await mirror.files(among: ["a", "gone"], where: { _ in true }).map(\.previews) == [[.thumbnail, .sizes]])
+    }
+
+    @Test func picturesAloneAreWrittenLazilyAndNeverPastTheCursor() async throws {
+        let stub = try MirrorStubbedAPI()
+        defer { stub.tearDown() }
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let clock = TestClock()
+        stub.server.page(at: 0, page([item("a", "a.mov")], cursor: 10))
+        let mirror = DriveMirror(scope: .library, directory: dir, server: server, account: "me@example.com",
+                                 api: { stub.api }, clock: { clock.now })
+        _ = try await mirror.sync()
+        let file = dir.appendingPathComponent("library.json")
+        let progress = dir.appendingPathComponent("library.cursor.json")
+        let written = try Data(contentsOf: file)
+
+        // A thumbnail made, then a pass that only moves the cursor.
+        stub.server.page(at: 10, page([pictured(item("a", "a.mov"))], cursor: 11))
+        stub.server.page(at: 11, page([], deleted: ["elsewhere"], cursor: 12))
+        _ = try await mirror.sync()
+        _ = try await mirror.sync()
+        #expect(try Data(contentsOf: file) == written, "the whole drive is not rewritten for one picture")
+        #expect(!FileManager.default.fileExists(atPath: progress.path), "nor the cursor moved past what the disk lacks")
+        let relaunched = DriveMirror(scope: .library, directory: dir, server: server, account: "me@example.com",
+                                     api: { stub.api })
+        #expect(await relaunched.files(among: ["a"], where: { _ in true }).first?.previews == [],
+                "a relaunch now fetches the change again, from cursor 10")
+
+        // Minutes on, the next pass writes it all.
+        clock.advance(DriveMirror.previewSaveInterval + 1)
+        stub.server.page(at: 12, page([], cursor: 12))
+        _ = try await mirror.sync()
+        let stored = try JSONDecoder().decode(DriveMirror.Stored.self, from: Data(contentsOf: file))
+        #expect(stored.replica.cursor == 12 && stored.replica.file(id: "a")?.previews == [.thumbnail, .sizes])
+    }
+
+    @Test func aReplicaSavedBeforePicturesWereKeptIsFetchedAgainOnce() async throws {
+        let stub = try MirrorStubbedAPI()
+        defer { stub.tearDown() }
+        let dir = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var old = Replica()
+        old.apply(changed: [item("a", "a.mov"), item("b", "b.mov")], deleted: [], folders: [], cursor: 10)
+        old.scope = "s1"
+        let stored = DriveMirror.Stored(identity: .init(server: server.absoluteString, account: "me@example.com"),
+                                        replica: old, complete: true, generation: "g1")
+        // As an older build wrote it: no `previews` on any file.
+        var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(stored)) as! [String: Any]
+        var fields = json["replica"] as! [String: Any]
+        var files = fields["files"] as! [String: [String: Any]]
+        for id in files.keys { files[id]?["previews"] = nil }
+        fields["files"] = files
+        json["replica"] = fields
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: json).write(to: dir.appendingPathComponent("drive.d1.json"))
+
+        let mirror = await DriveMirror.open(scope: .drive(id: "d1"), directory: dir, server: server,
+                                            account: "me@example.com", api: { stub.api })
+        #expect(await mirror.index.fileCount == 2)
+        #expect(await mirror.files(where: ThumbnailCandidate.lacksPreviews).isEmpty, "not known, so nothing is made")
+
+        // Fetched from the start, beside the tree; b has its pictures.
+        stub.server.page(at: 0, page([item("a", "a.mov"), pictured(item("b", "b.mov"))], cursor: 14, scope: "s1"))
+        let diff = try await mirror.sync()
+        #expect(Set(diff.updated).isSuperset(of: ["a", "b"]), "every file, for the worker to look at")
+        #expect(await mirror.isAuthoritative)
+        #expect(await mirror.files(where: ThumbnailCandidate.lacksPreviews).map(\.id) == ["a"])
+
+        // Once: the next pass carries on from the new cursor.
+        stub.server.page(at: 14, page([], cursor: 14, scope: "s1"))
+        _ = try await mirror.sync()
+        let cursors = stub.server.requests(to: "/api/files/delta").map {
+            URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "cursor" }?.value
+        }
+        #expect(cursors == ["0", "14"])
     }
 }

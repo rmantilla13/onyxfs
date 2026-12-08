@@ -7,6 +7,7 @@ import {
 } from '@/lib/video-time';
 import { frameIndexAt, framePosition, layoutFromMetadata } from '@/lib/filmstrip';
 import { pendingSeek } from '@/lib/pending-seek';
+import { frameFollower } from '@/lib/frame-follow';
 import useContainedRect from '@/app/components/review/useContainedRect';
 import Icon from '@/app/components/ui/Icon';
 
@@ -33,11 +34,14 @@ import Icon from '@/app/components/ui/Icon';
  * follows the presented frame with requestVideoFrameCallback, whose
  * `mediaTime` is the timestamp of the frame the compositor actually showed
  * (timeupdate fires four times a second and says nothing about frames), and
- * falls back to timeupdate/seeked where that API is missing. The rate is the
- * file's exact one when it was probed (lib/mp4-probe.js), so the timecode
- * reads as the NLE's does, start timecode and drop-frame included; without
- * one it assumes 30 and says so on hover. Seeks land mid-frame
- * (secondsOfFrame), the one instant Chrome and Safari agree on.
+ * falls back to timeupdate/seeked where that API is missing. That frame is
+ * kept exactly, and the label repainted from it a few times a second while
+ * playing and on every frame while paused (lib/frame-follow.js) — not a
+ * re-render of the whole player per frame. The rate is the file's exact one
+ * when it was probed (lib/mp4-probe.js), so the timecode reads as the NLE's
+ * does, start timecode and drop-frame included; without one it assumes 30 and
+ * says so on hover. Seeks land mid-frame (secondsOfFrame), the one instant
+ * Chrome and Safari agree on.
  *
  * REVIEW. `markers` are comments on the scrub bar (click one to land on its
  * frame), `overlay` renders inside the stage on the picture's own rectangle —
@@ -59,11 +63,23 @@ import Icon from '@/app/components/ui/Icon';
  * is kept and made when the metadata arrives — the latest one, not the deep
  * link's (lib/pending-seek.js).
  *
+ * SCRUBBING. A press on the bar seeks exactly, as a click always did. A drag
+ * from there keeps at most one seek in flight and makes only the latest of
+ * the moves that came while it was out, approximately (fastSeek) where the
+ * browser can; a drag that stops, still held, and letting go seek exactly to
+ * where the pointer is (lib/pending-seek.js). While the video trails the drag,
+ * or shows only what its approximate seeks find, the filmstrip's tile for the
+ * drag position stands in for the picture, so the stage follows the finger
+ * even before the video catches up. The sheet is fetched when the pointer
+ * comes onto the player, or once the page is idle — not on the first hover
+ * over the bar, which then showed an empty box.
+ *
  * HEAVY FILES. A multi-gigabyte master streamed from object storage seeks
  * badly, and every byte is egress. So while no proxy rendition exists the
- * player shows the poster and does not touch the master until someone presses
- * play — `preload="none"` until then. With a proxy it loads metadata eagerly,
- * because the proxy is small.
+ * player shows the poster and does not touch a master over HEAVY_BYTES until
+ * someone presses play — `preload="none"` until then. A proxy, or a clip under
+ * that, loads its metadata eagerly: it is small, and knowing its length and
+ * first frame early is what lets it start without a wait.
  */
 
 // Above this, warn that seeking will buffer. Under it, streaming the original
@@ -71,10 +87,20 @@ import Icon from '@/app/components/ui/Icon';
 const HEAVY_BYTES = 500 * 1024 * 1024;
 const VOLUME_KEY = 'onyx.player.volume';
 const SPEEDS = [0.25, 0.5, 1, 1.5, 2];
+// How long a drag's picture may go without landing before the filmstrip
+// stands in for it. A drag the video keeps up with exactly — a proxy, a
+// stretch already buffered, in a browser without fastSeek — lands every few
+// frames and keeps its own pictures, which are exact where a tile is the
+// nearest of forty.
+const COVER_AFTER_MS = 150;
+// How long a held drag stays still before, where its seeks are approximate,
+// the frame under the pointer is sought exactly: a drag that stops to look
+// shows the frame it stopped on, not a keyframe up to a GOP away.
+const REST_MS = 150;
 
 const VideoPlayer = forwardRef(function VideoPlayer({
   file, startAt = 0, onRangeChange, markers = null, onMarkerClick, onFrameChange, overlay = null, onComment,
-  onTime, captions = null,
+  onTime, captions = null, proxy: job = null,
 }, ref) {
   const video = useRef(null);
   const track = useRef(null);
@@ -101,9 +127,24 @@ const VideoPlayer = forwardRef(function VideoPlayer({
   const [range, setRange] = useState({ inFrame: null, outFrame: null });
   const [hover, setHover] = useState(null);
   const [scrubbing, setScrubbing] = useState(false);
+  // Where the drag last asked to be, for a drag the system cancels.
+  const scrubbed = useRef(0);
+  // Whether the filmstrip stands in for the picture: from a drag that has
+  // gone COVER_AFTER_MS without the video landing, until it lands where it
+  // was last asked — after letting go, too.
+  const [covered, setCovered] = useState(false);
+  const coverTimer = useRef(0);
+  const restTimer = useRef(0);
   const [error, setError] = useState(null);
-  // A proxy is small enough to preload; a master is not, so it waits for a
-  // deliberate press. `started` is what flips preload on.
+  // What this file is encoded as is not something this browser decodes —
+  // Chrome with no HEVC decoder, Firefox and ProRes — so the element fails,
+  // or plays the sound alone. A streamable version plays everywhere: one is
+  // offered (below), whatever the file's size.
+  const [undecodable, setUndecodable] = useState(false);
+  const cannotDecode = 'This browser cannot decode this video. Download it to view.';
+  // A proxy or a light clip is small enough to preload; a heavy master is
+  // not, so it waits for a deliberate press. `started` is what flips preload
+  // on for it.
   const [started, setStarted] = useState(false);
 
   // The picture's shape, which decides the stage's size in every state. The
@@ -133,11 +174,49 @@ const VideoPlayer = forwardRef(function VideoPlayer({
     return () => { live = false; };
   }, [ratio, poster]);
 
-  const proxy = file?.proxyUrl || null;
+  // The rendition, preferred over the master whenever there is one. The live
+  // job's URL wins over the one the page was rendered with, so a transcode that
+  // finishes while this page is open is picked up without a reload — and a
+  // rendition of replaced footage (stale) is never used, whichever it came from.
+  // `job` is useProxy's whole return value: the row under `.proxy`, the actions
+  // beside it.
+  const row = job?.proxy || null;
+  const proxy = (row && !row.stale ? row.url : null) || file?.proxyUrl || null;
   const src = proxy || file?.url || null;
   const heavy = !proxy && Number(file?.size) > HEAVY_BYTES;
+  // The job's own status (lib/proxies.js PROXY_STATUSES, plus 'none' for a file
+  // with no job), live where this page is watching one and from the server's
+  // render otherwise. Never a paraphrase: a spelling that drifts from the
+  // queue's reads as "no proxy".
+  const proxyStatus = row?.status || file?.proxyStatus || null;
+  const making = proxyStatus === 'queued' || proxyStatus === 'working';
+  // A new source — the streamable version, landing while the page is open —
+  // is tried afresh.
+  useEffect(() => { setError(null); setUndecodable(false); }, [src]);
   const strip = useMemo(() => layoutFromMetadata(file?.metadata), [file?.metadata]);
   const stripUrl = file?.filmstripUrl || null;
+
+  // The filmstrip sheet, fetched before the bar needs it: when the pointer
+  // comes onto the player, or once the page is idle after it mounts (a touch
+  // has no hover to warn of it). Fetched on the first hover over the bar, as
+  // it was, the first preview was an empty box while it downloaded. The image
+  // is held so the browser keeps it, for the hover and the stage to draw from.
+  const sheet = useRef(null);
+  const warmStrip = useCallback(() => {
+    if (!stripUrl || sheet.current?.url === stripUrl) return;
+    const img = new Image();
+    img.src = stripUrl;
+    sheet.current = { url: stripUrl, img };
+  }, [stripUrl]);
+  useEffect(() => {
+    if (!stripUrl) return undefined;
+    if (typeof window.requestIdleCallback === 'function') {
+      const id = window.requestIdleCallback(warmStrip, { timeout: 4000 });
+      return () => window.cancelIdleCallback?.(id);
+    }
+    const id = setTimeout(warmStrip, 2000);
+    return () => clearTimeout(id);
+  }, [stripUrl, warmStrip]);
 
   // The frame model: the exact rate the container recorded, its start
   // timecode and drop-frame flag — or the assumed 30, marked as a guess.
@@ -150,9 +229,14 @@ const VideoPlayer = forwardRef(function VideoPlayer({
     [fps, md.tcStart, md.dropFrame],
   );
   const total = frameCount({ frames: md.frames, duration, fps });
-  const [frame, setFrame] = useState(() => frameAt(Number(startAt) || 0, fps));
-  const frameRef = useRef(frame);
-  frameRef.current = frame;
+  // `frame` is what the label shows. While playing it is repainted a few
+  // times a second, not on every frame (lib/frame-follow.js), so it can trail
+  // the picture by a frame or two; what acts on "this frame" — a step, In and
+  // Out, a comment, the review panel — reads the frame on screen, exactly,
+  // from onScreen.
+  const [frame, paintFrame] = useState(() => frameAt(Number(startAt) || 0, fps));
+  const onScreen = useRef(null);
+  if (!onScreen.current) onScreen.current = frameFollower(paintFrame, { start: frame });
 
   // The picture's own size, for placing the overlay on it: recorded at
   // upload, then the element's once its metadata arrives.
@@ -210,26 +294,36 @@ const VideoPlayer = forwardRef(function VideoPlayer({
 
   // Follow the frame on screen. requestVideoFrameCallback fires once per
   // presented frame, with that frame's timestamp — during playback, and once
-  // after each seek while paused. Where it is missing (older Firefox), the
-  // media events are the best there is.
+  // after each seek while paused. Every one is kept; the label is repainted
+  // from them at most fifteen times a second while playing, from each one
+  // while paused, and on pause with the frame playback stopped on
+  // (lib/frame-follow.js). Where the callback is missing (older Firefox), the
+  // media events are the best there is, and a few a second anyway.
   useEffect(() => {
     const v = video.current;
     if (!v) return undefined;
+    const follow = onScreen.current;
     // Until the source loads (a master waits for play) its currentTime is 0
     // whatever was asked for; the label shows where playback will start.
-    setFrame(frameAt(v.readyState > 0 ? v.currentTime : intent.current.pending() ?? 0, fps));
+    follow.set(frameAt(v.readyState > 0 ? v.currentTime : intent.current.pending() ?? 0, fps));
     if (typeof v.requestVideoFrameCallback === 'function') {
       let live = true;
       let handle = 0;
-      const tick = (_now, meta) => {
+      const tick = (now, meta) => {
         if (!live) return;
-        setFrame(frameAt(meta.mediaTime, fps));
+        follow.onFrame(frameAt(meta.mediaTime, fps), now, v.paused);
         handle = v.requestVideoFrameCallback(tick);
       };
+      const settle = () => follow.settle();
       handle = v.requestVideoFrameCallback(tick);
-      return () => { live = false; v.cancelVideoFrameCallback?.(handle); };
+      v.addEventListener('pause', settle);
+      return () => {
+        live = false;
+        v.cancelVideoFrameCallback?.(handle);
+        v.removeEventListener('pause', settle);
+      };
     }
-    const sync = () => setFrame(frameAt(v.currentTime, fps));
+    const sync = () => follow.set(frameAt(v.currentTime, fps));
     v.addEventListener('timeupdate', sync);
     v.addEventListener('seeked', sync);
     return () => {
@@ -250,17 +344,21 @@ const VideoPlayer = forwardRef(function VideoPlayer({
     onFrameChange(frame, { playing });
   }, [frame, playing, onFrameChange]);
 
-  const seek = useCallback((to) => {
+  // `how` is which of lib/pending-seek.js's seeks: 'seek', exact, for
+  // everything but the scrub bar; 'scrub', a move along it, which waits for
+  // the seek in flight and may land on a keyframe near `to`; 'release',
+  // letting go of it, exact.
+  const seek = useCallback((to, how = 'seek') => {
     const v = video.current;
     if (!v || !Number.isFinite(to)) return;
     const length = v.duration || duration;
     const clamped = Math.min(Math.max(0, to), length || to);
-    intent.current.seek(v, clamped);
+    intent.current[how](v, clamped);
     setCurrent(clamped);
     onTime?.(clamped);
     // No frame will be presented to say where this landed until the source
     // loads, so the label moves now.
-    if (v.readyState === 0) setFrame(frameAt(clamped, fps));
+    if (v.readyState === 0) onScreen.current.set(frameAt(clamped, fps));
   }, [duration, fps, onTime]);
 
   // Where the player is, or will be once it has loaded: the base for a
@@ -276,13 +374,13 @@ const VideoPlayer = forwardRef(function VideoPlayer({
   const seekToFrame = useCallback((n) => {
     const f = clampFrame(n, total);
     setStarted(true);
-    setFrame(f);
+    onScreen.current.set(f);
     seek(secondsOfFrame(f, fps));
   }, [seek, total, fps]);
 
   const step = useCallback((dir) => {
     video.current?.pause();
-    seekToFrame(frameRef.current + dir);
+    seekToFrame(onScreen.current.frame() + dir);
   }, [seekToFrame]);
 
   /**
@@ -293,7 +391,7 @@ const VideoPlayer = forwardRef(function VideoPlayer({
    */
   const hold = useCallback(() => {
     video.current?.pause();
-    if (!intent.current.presented()) seekToFrame(frameRef.current);
+    if (!intent.current.presented()) seekToFrame(onScreen.current.frame());
   }, [seekToFrame]);
 
   useImperativeHandle(ref, () => ({
@@ -303,8 +401,11 @@ const VideoPlayer = forwardRef(function VideoPlayer({
     seekTo: (seconds) => { setStarted(true); seek(seconds); },
     pause: () => video.current?.pause(),
     hold,
-    frame: () => frameRef.current,
+    frame: () => onScreen.current.frame(),
     time: position,
+    // The <video> itself, for "Download as…" to take a still of the frame on
+    // screen (from a copy of its own: this one is not CORS-read, so not readable).
+    element: () => video.current,
   }), [seekToFrame, hold, seek, position]);
 
   // A track added after the video loaded is not shown by `default` alone in
@@ -360,13 +461,13 @@ const VideoPlayer = forwardRef(function VideoPlayer({
     const out = Math.min(inFrame + 1, lastFrame);
     return out > inFrame ? { inFrame, outFrame: out } : { inFrame: Math.max(0, out - 1), outFrame: out };
   }, [lastFrame]);
-  const setIn = useCallback(() => setRange((r) => tidy({ ...r, inFrame: frameRef.current })), [tidy]);
-  const setOut = useCallback(() => setRange((r) => tidy({ ...r, outFrame: frameRef.current })), [tidy]);
+  const setIn = useCallback(() => setRange((r) => tidy({ ...r, inFrame: onScreen.current.frame() })), [tidy]);
+  const setOut = useCallback(() => setRange((r) => tidy({ ...r, outFrame: onScreen.current.frame() })), [tidy]);
   const clearRange = useCallback(() => setRange({ inFrame: null, outFrame: null }), []);
   const comment = useCallback(() => {
     if (!onComment) return;
     hold();
-    onComment({ frame: frameRef.current });
+    onComment({ frame: onScreen.current.frame() });
   }, [onComment, hold]);
 
   const toggleFullscreen = useCallback(() => {
@@ -407,18 +508,48 @@ const VideoPlayer = forwardRef(function VideoPlayer({
     }
   }, [togglePlay, doShuttle, seek, position, step, duration, setIn, setOut, clearRange, toggleFullscreen, onComment, comment]);
 
+  // The filmstrip stands in for the picture once a drag has gone
+  // COVER_AFTER_MS without the video landing on a frame it was sent to. Each
+  // exact landing starts the wait again (onSeeked), so a video that keeps up
+  // is never covered. An approximate one does not: what it found can be a
+  // GOP from the pointer, twenty seconds on a long-GOP original, where the
+  // tile is never more than half the time between two tiles from it.
+  const armCover = () => {
+    if (!strip || !stripUrl || covered || coverTimer.current) return;
+    coverTimer.current = setTimeout(() => {
+      coverTimer.current = 0;
+      const v = video.current;
+      if (v && !intent.current.landed(v)) setCovered(true);
+    }, COVER_AFTER_MS);
+  };
+  useEffect(() => () => {
+    clearTimeout(coverTimer.current);
+    clearTimeout(restTimer.current);
+  }, []);
+
   // Scrubbing uses pointer capture so a drag continues outside the bar — which
-  // is most drags, because the bar is a few pixels tall.
-  const scrubTo = (clientX) => {
+  // is most drags, because the bar is a few pixels tall. `how` is 'seek' for
+  // the press, exact, and 'scrub' for each move after it.
+  const scrubTo = (clientX, how = 'scrub') => {
     if (!bar.current) return;
-    seek(timeFromPointer(clientX, bar.current.getBoundingClientRect(), duration));
+    scrubbed.current = timeFromPointer(clientX, bar.current.getBoundingClientRect(), duration);
+    seek(scrubbed.current, how);
+    armCover();
+    clearTimeout(restTimer.current);
+    restTimer.current = setTimeout(() => {
+      restTimer.current = 0;
+      seek(scrubbed.current, 'rest');
+    }, REST_MS);
   };
 
+  // The press is an exact seek, as a click on the bar always was: a click is
+  // a press that never moved, and letting go where it was pressed makes no
+  // second seek. Only the moves after it are approximate.
   const onPointerDown = (e) => {
     e.currentTarget.setPointerCapture?.(e.pointerId);
     setScrubbing(true);
     setStarted(true);
-    scrubTo(e.clientX);
+    scrubTo(e.clientX, 'seek');
   };
   const onPointerMove = (e) => {
     if (bar.current) {
@@ -426,9 +557,48 @@ const VideoPlayer = forwardRef(function VideoPlayer({
     }
     if (scrubbing) scrubTo(e.clientX);
   };
+  // Letting go lands exactly where the pointer was: the drag's own seeks were
+  // approximate, and the ones it outran were never made. A drag the system
+  // cancels (the touch taken for a gesture) lands where it last asked to be.
+  // That exact seek can be a long decode from a keyframe far off, so the
+  // filmstrip stands in for it as for the drag, until it lands.
   const onPointerUp = (e) => {
-    e.currentTarget.releasePointerCapture?.(e.pointerId);
+    // Released by the browser anyway once a pointer is up or cancelled, and
+    // a cancelled one may already be gone, which throws.
+    try { e.currentTarget.releasePointerCapture?.(e.pointerId); } catch { /* already released */ }
     setScrubbing(false);
+    clearTimeout(restTimer.current);
+    restTimer.current = 0;
+    if (!scrubbing) return;
+    if (e.type === 'pointerup' && bar.current) {
+      scrubbed.current = timeFromPointer(e.clientX, bar.current.getBoundingClientRect(), duration);
+    }
+    seek(scrubbed.current, 'release');
+    armCover();
+  };
+
+  // A seek landed. While a drag is on, the bar and the transcript stay with
+  // the pointer rather than the seeks it has outrun. The filmstrip goes once
+  // the video is where it was last asked to be; until then an exact landing
+  // gives the next seek COVER_AFTER_MS of its own, and an approximate one
+  // does not. React's listener was added when the element was made, so it
+  // runs before pending-seek's own: the seek asked about is the one that has
+  // just landed, not the one the drag makes next.
+  const onSeeked = (e) => {
+    const v = e.target;
+    if (!scrubbing) onTime?.(v.currentTime);
+    if (intent.current.landed(v)) {
+      clearTimeout(coverTimer.current);
+      coverTimer.current = 0;
+      setCovered(false);
+      return;
+    }
+    if (!scrubbing) return;
+    if (intent.current.onTarget(v)) {
+      clearTimeout(coverTimer.current);
+      coverTimer.current = 0;
+    }
+    armCover();
   };
 
   if (!src) {
@@ -444,6 +614,40 @@ const VideoPlayer = forwardRef(function VideoPlayer({
   const stripStyle = strip && stripUrl && hover != null
     ? { ...framePosition(frameIndexAt(hover, duration, strip.frames), strip), backgroundImage: `url(${stripUrl})` }
     : null;
+  // The drag's tile on the stage: the hover's own geometry, enlarged as a
+  // whole onto the picture's rectangle, so the sprite offsets stay the whole
+  // pixels they were made in. `current` is the drag's position, not the
+  // video's, until it lands.
+  let coverStyle = null;
+  if (covered && strip && stripUrl && rect.width > 0 && rect.height > 0) {
+    const k = Math.min(rect.width / strip.tileWidth, rect.height / strip.tileHeight);
+    coverStyle = {
+      ...framePosition(frameIndexAt(current, duration, strip.frames), strip),
+      backgroundImage: `url(${stripUrl})`,
+      left: rect.x + (rect.width - strip.tileWidth * k) / 2,
+      top: rect.y + (rect.height - strip.tileHeight * k) / 2,
+      transform: `scale(${k})`,
+    };
+  }
+  // Where the streamable version is, for the notes under a heavy master and
+  // under one this browser cannot play; null when nothing is under way.
+  const proxyNews = proxyStatus === 'queued' ? ' A streamable version is waiting for a Mac to make it.'
+    : proxyStatus === 'working'
+      ? ` A streamable version is being made${row?.progress > 0 ? ` — ${Math.round(row.progress * 100)}%` : ''}${row?.device ? ` on ${row.device}` : ''}.`
+      : null;
+  // Asking is only offered to someone who could act on the answer, and only
+  // when nothing is already in flight. A failure says why and offers the
+  // retry in the same breath — a red line with no way forward is where
+  // people give up.
+  const ask = job?.canRequest && !making && (
+    <>
+      {' '}
+      <button type="button" className="btn btn-ghost btn-sm" disabled={job.busy} onClick={job.request}>
+        {job.busy ? 'Asking…' : proxyStatus === 'failed' || row?.stale ? 'Try again' : 'Make a streamable version'}
+      </button>
+      {proxyStatus === 'failed' && row?.error ? ` Last attempt: ${row.error}` : ''}
+    </>
+  );
 
   return (
     <div
@@ -453,6 +657,7 @@ const VideoPlayer = forwardRef(function VideoPlayer({
       role="group"
       aria-label={`Video player for ${file.name}`}
       onKeyDown={onKeyDown}
+      onPointerEnter={warmStrip}
     >
       <div className="player-stage" ref={stage} style={{ '--ratio': ratio || 16 / 9 }}>
         <video
@@ -462,12 +667,20 @@ const VideoPlayer = forwardRef(function VideoPlayer({
           playsInline
           // No picture-in-picture, the player's or the browser's hover button.
           disablePictureInPicture
-          // Nothing is fetched until play is pressed on a master with no
+          // Nothing is fetched until play is pressed on a heavy master with no
           // proxy: opening a detail page should not cost a gigabyte of egress.
-          preload={started || proxy ? 'metadata' : 'none'}
+          // A proxy or a light clip loads its metadata at once (`heavy` is
+          // false for both), so it starts without a wait.
+          preload={started || !heavy ? 'metadata' : 'none'}
           onClick={togglePlay}
           onLoadedMetadata={(e) => {
             setReady(true);
+            // A picture this browser cannot decode, beside a sound it can:
+            // Chrome plays the sound over the poster and says nothing.
+            if (!e.target.videoWidth && !e.target.videoHeight && !proxy) {
+              setUndecodable(true);
+              setError(cannotDecode);
+            }
             if (Number.isFinite(e.target.duration) && e.target.duration > 0) setDuration(e.target.duration);
             if (e.target.videoWidth && e.target.videoHeight) {
               setRatio(e.target.videoWidth / e.target.videoHeight);
@@ -477,11 +690,17 @@ const VideoPlayer = forwardRef(function VideoPlayer({
             // deep link, or anything since that overtook it — made now that
             // there is.
             intent.current.loaded(e.target);
+            // A drag made before there was anything to seek ends here if the
+            // load had nowhere to go; otherwise when that seek lands.
+            if (intent.current.landed(e.target)) setCovered(false);
           }}
           // Either one ends the poster: from here the stage shows frames.
           onSeeking={() => intent.current.shown()}
-          onSeeked={(e) => onTime?.(e.target.currentTime)}
+          onSeeked={onSeeked}
           onTimeUpdate={(e) => {
+            // A drag owns the playhead: the seeks it outran land behind the
+            // pointer, and a range loop would pull it back to In.
+            if (scrubbing) return;
             const t = e.target.currentTime;
             setCurrent(t);
             onTime?.(t);
@@ -496,7 +715,14 @@ const VideoPlayer = forwardRef(function VideoPlayer({
           onPause={() => setPlaying(false)}
           onEnded={() => setPlaying(false)}
           onVolumeChange={(e) => { setVolume(e.target.volume); setMuted(e.target.muted); }}
-          onError={() => setError('This browser cannot decode this video. Download it to view.')}
+          onError={(e) => {
+            setCovered(false);
+            setError(cannotDecode);
+            // Not a link that ran out (MEDIA_ERR_NETWORK, ABORTED): the
+            // format itself (MEDIA_ERR_DECODE, SRC_NOT_SUPPORTED).
+            const code = e.currentTarget.error?.code;
+            if (!proxy && (code === 3 || code === 4)) setUndecodable(true);
+          }}
           loop={loop && inPoint == null}
         >
           {captions?.src && (
@@ -512,6 +738,8 @@ const VideoPlayer = forwardRef(function VideoPlayer({
           )}
         </video>
 
+        {coverStyle && <div className="player-cover" style={coverStyle} aria-hidden="true" />}
+
         {/* On the picture's own rectangle, not the stage's: the stage
             letterboxes, and a drawing belongs to the frame. Inside the
             stage, so it goes fullscreen with it. */}
@@ -523,7 +751,7 @@ const VideoPlayer = forwardRef(function VideoPlayer({
 
         {!started && !proxy && (
           <button className="player-bigplay" onClick={togglePlay} aria-label="Play">
-            <Icon name="play" size={48} strokeWidth={1.5} fill="currentColor" />
+            <Icon name="play" size={48} fill="currentColor" />
           </button>
         )}
       </div>
@@ -566,6 +794,7 @@ const VideoPlayer = forwardRef(function VideoPlayer({
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
+          onPointerCancel={onPointerUp}
           onPointerLeave={() => setHover(null)}
         >
           {spans.map((s, i) => (
@@ -594,7 +823,7 @@ const VideoPlayer = forwardRef(function VideoPlayer({
         </div>
 
         <div className="player-controls">
-          <button className="btn btn-icon" onClick={togglePlay} aria-label={playing ? 'Pause' : 'Play'} aria-pressed={playing}>
+          <button className="btn btn-icon" onClick={togglePlay} aria-label={playing ? 'Pause' : 'Play'}>
             <Icon name={playing ? 'pause' : 'play'} /* icons: pause play */ />
           </button>
           <button className="btn btn-icon" onClick={() => step(-1)} aria-label="Previous frame">
@@ -651,9 +880,14 @@ const VideoPlayer = forwardRef(function VideoPlayer({
       {heavy && (
         <p className="small muted player-note">
           {Math.round(Number(file.size) / 1e9 * 10) / 10} GB original — seeking will buffer while it streams.
-          {file.proxyStatus === 'queued' || file.proxyStatus === 'running'
-            ? ' A streamable version is being prepared.'
-            : ' Downloading is faster if you need to scrub.'}
+          {proxyNews ?? ' Downloading is faster if you need to scrub.'}
+          {ask}
+        </p>
+      )}
+      {!heavy && !proxy && undecodable && (making || job?.canRequest) && (
+        <p className="small muted player-note">
+          {proxyNews ?? ' A streamable version plays in every browser.'}
+          {ask}
         </p>
       )}
     </div>

@@ -154,8 +154,27 @@ head of a faststart MP4 to pull a frame — range-read instead of downloading.
 The same fix is what makes frame sampling for embeddings viable.
 
 **2.8 — video proxies.** Scrubbing a multi-GB master through a presigned URL is
-unusable. Generate an HLS or 1080p proxy at ingest, play that, keep the original
-for download. Same worker as 2.7, so build them together.
+unusable. Generate a 1080p proxy at ingest, play that, keep the original for
+download.
+
+The server half is built: a `proxies` job table with the same queue idiom as
+transcripts (atomic claim, ten-minute renewable lease), `GET
+/api/proxies/queue` to find work, `POST /api/files/[id]/proxy/claim` to take it,
+`PATCH`/`PUT` on `/api/files/[id]/proxy` to report and finish. The rendition is
+1080p H.264 High @ CRF 23 with a 6 Mbps ceiling and stereo AAC
+(`lib/proxies.js`, which also builds the ffmpeg argv), the key is server-named
+as `_thumbs/<uuid>.proxy.mp4`, and the player prefers it and falls back to the
+master. A heavy upload (video, S3, ≥ 200 MB) is queued automatically.
+
+Not HLS: one progressive mp4 with a faststart moov seeks well enough over a
+signed URL, and HLS means a manifest, segment keys and a playlist signer — a
+lot of surface for a library one person scrubs. Worth revisiting if the proxy
+itself turns out to seek badly.
+
+What is left is the worker: `desktop/src-tauri` claiming a job, running ffmpeg
+and PUTting the result. A rendition over 5 GB (about 1h50m at the ceiling) needs
+a multipart upload, which the claim does not hand out yet — the worker reports a
+failure instead of writing a truncated file.
 
 ### Phase 3 — Interface and scale
 
@@ -278,9 +297,9 @@ apple/
 | 5.3 | Same extension on iOS | The source is shared; this is provisioning, memory profiling under the 50MB cap, and Files.app testing. |
 | 5.4 | Writes | Create, rename, move, delete, modify → `POST /api/files`, `PATCH /api/files/[id]`, multipart for large. Background `URLSession` so a 20GB upload survives the app being killed. |
 | 5.5 | Conflict policy, written down | Server keeps a `version` counter per file; a write carries the version it was based on; mismatch → the server keeps both, the loser is renamed `name (conflict from <device>)`. Decided here, not discovered later. |
-| 5.6 | iOS app proper | Browse, search (Phase 2.5's hybrid endpoint), preview, share links, camera-roll import, share-sheet extension. |
+| 5.6 | iOS app proper | **Started.** Native SwiftUI (iOS 18): sign-in (sheet, magic link through Safari, pairing code), drives and folders from the web's listing, search, previews (photos, streaming video and sound, Quick Look), share. Next: camera-roll import, share-sheet extension, share links. |
 | 5.7 | macOS ingest worker | Move Phase 2.3 here: frames + SigLIP embeddings on upload, on the Neural Engine. The Tauri worker becomes Windows-only. |
-| 5.8 | Distribution | Apple Developer account, notarised direct download for macOS (Sparkle for updates, replacing Tauri's updater), TestFlight then App Store for iOS. |
+| 5.8 | Distribution | Apple Developer account, notarised direct download for macOS (Sparkle for updates, replacing Tauri's updater), TestFlight then App Store for iOS. **TestFlight:** `apple/scripts/release-ios.sh --upload` (apple/README.md). |
 
 #### Server work this needs (small)
 

@@ -1,15 +1,19 @@
 'use server';
 
+import { redirect } from 'next/navigation';
+import { AuthError } from 'next-auth';
 import { signIn } from '@/auth';
 import { isEmailGrantedAccess } from '@/lib/auth-allowlist';
-import { createOrGetInviteRequest, hasConnectionString } from '@/lib/db';
-import { readGlobalFlags } from '@/lib/authz';
-import { notifyAccessRequest } from '@/lib/notify';
+import { hasConnectionString } from '@/lib/db';
 import { printsSignInLinks } from '@/lib/signin-email';
 import { safeReturnPath } from '@/lib/return-path';
 
 /**
  * Send a magic link — but only to an address that is already approved.
+ *
+ * There is no sign-up. An address gets in because an admin added it (Admin →
+ * Access requests) or because it is in ADMIN_EMAILS; nothing on this page
+ * can add one.
  *
  * Pre-validating here rather than letting Auth.js's signIn callback reject at
  * the end means an unapproved address never receives an email at all. The
@@ -69,24 +73,46 @@ export async function requestMagicLink(_prev, formData) {
   }
 }
 
+// Said for every refusal of a password, whatever the reason: no such
+// account, no password, a wrong one, a locked one. lib/password-signin.js
+// keeps them looking and taking the same, so this form is no oracle for who
+// has a password, as the form above is none for who is approved.
+const WRONG_PASSWORD = 'That email and password don’t match. After ten wrong tries, a password stops working for fifteen minutes.';
+
 /**
- * Ask an admin for access. Idempotent per address. Refused when the
- * `inviteRequests` flag is off — read here, not taken from the page, which
- * only hides the form.
+ * Sign in with a password — for the accounts an admin gave one, such as App
+ * Review's (lib/password-signin.js). Everyone else signs in with a link.
+ *
+ * Auth.js does the checking: the 'password' provider's authorize, then the
+ * signIn callback's approved-and-not-suspended gate. On success it sets the
+ * session cookie and this sends the browser on — to where the form says it
+ * was going (the app's /space/authorize, when the app asked), or the library.
  */
-export async function requestAccess(_prev, formData) {
-  const flags = await readGlobalFlags();
-  if (!flags?.inviteRequests) return { error: 'Requests are not being taken. Ask an admin to add you.' };
+export async function signInWithPassword(_prev, formData) {
   const email = String(formData.get('email') || '').trim().toLowerCase();
-  const name = String(formData.get('name') || '').trim();
-  const reason = String(formData.get('reason') || '').trim();
-  if (!email.includes('@')) return { error: 'Enter a valid email address.' };
-  try {
-    await createOrGetInviteRequest({ email, name: name || null, reason: reason || null });
-    await notifyAccessRequest({ email, name, reason });
-    return { requested: true };
-  } catch (e) {
-    console.error('[signin] access request failed:', e.message);
-    return { error: 'Could not submit the request. Try again in a moment.' };
+  const password = String(formData.get('password') || '');
+  if (!email.includes('@') || !password) return { error: 'Enter your email address and password.' };
+
+  if (!hasConnectionString().ok) {
+    console.error('[signin] no DATABASE_URL (or POSTGRES_URL) — sign-in cannot reach the database. Set it in Vercel → Settings → Environment Variables and redeploy.');
+    return { error: 'Sign-in is not available: this server has no database configured (DATABASE_URL is unset). Set it and redeploy — retrying will not help.' };
   }
+
+  const redirectTo = safeReturnPath(formData.get('callbackUrl')) || '/files';
+  let target;
+  try {
+    // redirect: false, then redirect() below, outside the try: the redirect
+    // Auth.js would throw on success is not an error to catch here.
+    target = await signIn('password', { email, password, redirect: false, redirectTo });
+  } catch (e) {
+    if (e instanceof AuthError) {
+      if (e.type === 'CredentialsSignin') return { error: WRONG_PASSWORD };
+      if (e.type === 'AccessDenied') return { error: 'That address is not approved for this workspace, or its access is paused.' };
+    }
+    console.error('[signin] password sign-in failed:', e?.message || e);
+    return { error: 'Could not sign you in. Try again in a moment.' };
+  }
+  // Auth.js answers with the address it settled on (auth.config.js's
+  // redirect callback keeps it on this site); a path of it, to be sure.
+  redirect(safeReturnPath(target) || redirectTo);
 }

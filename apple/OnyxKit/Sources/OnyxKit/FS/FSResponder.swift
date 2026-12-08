@@ -33,15 +33,27 @@ public protocol FSSource: Sendable {
     /// The drive's name and what this account may do in it, as the app
     /// knows them now.
     func volumeInfo() async -> FSVolumeInfo
+    /// The drive's disk icon, an .icns (DriveIcon); nil for none.
+    func volumeIcon() async -> Data?
+    /// Finder is about to list `path` (mounted, "" for the drive): what is
+    /// fetched only when looked at — the Collections folder — is fetched now.
+    func listed(_ path: String) async
+}
+
+extension FSSource {
+    public func volumeIcon() async -> Data? { nil }
+    public func listed(_ path: String) async {}
 }
 
 public struct FSSnapshot: Sendable {
     public var revision: UInt64
     public var index: MirrorIndex
     public var overlay: FSOverlay
+    /// The drive's collections as read-only folders (FSCollections).
+    public var collections: FSCollections
 
-    public init(revision: UInt64, index: MirrorIndex, overlay: FSOverlay = .none) {
-        self.revision = revision; self.index = index; self.overlay = overlay
+    public init(revision: UInt64, index: MirrorIndex, overlay: FSOverlay = .none, collections: FSCollections = .none) {
+        self.revision = revision; self.index = index; self.overlay = overlay; self.collections = collections
     }
 }
 
@@ -111,6 +123,7 @@ public struct FSResponder: Sendable {
     /// files, each by name. 404 when there is no such folder.
     func list(path raw: String?) async -> DAVResponse {
         guard let raw, let path = Self.mountedPath(raw) else { return Self.badPath }
+        await source.listed(path)
         let (generation, view) = await log.current()
         guard let kids = view.children(of: path) else { return Self.error(404, "There is no such folder.") }
         let local = await keptOffline(kids)
@@ -191,10 +204,30 @@ public struct FSResponder: Sendable {
                                           paths: answer.paths.map(Self.wirePath)))
     }
 
+    /// Whether a write may not touch one of `raws` (wire paths): it, or the
+    /// nearest folder above it that exists, is locked (FSView.isLocked). An
+    /// unreadable path is not locked here; the write turns it down on its
+    /// own. All judged on one view of the drive: a move names two paths, and
+    /// each view asked for can cost a comparison of the tree.
+    func isLocked(any raws: [String]) async -> Bool {
+        let paths = raws.compactMap(Self.mountedPath)
+        guard !paths.isEmpty else { return false }
+        let (_, view) = await log.current()
+        return paths.contains(where: view.isLocked)
+    }
+
     /// `GET /fs/v1/volume`: the disk's figures, now.
     func volume() async -> DAVResponse {
         let (_, view) = await log.current()
         return Self.json(200, volumeJSON(await source.volumeInfo(), view))
+    }
+
+    /// `GET /fs/v1/icon`: the drive's disk icon, an .icns, which the extension
+    /// puts where macOS looks for a disk's own. 404 when it has none.
+    func icon() async -> DAVResponse {
+        guard let icon = await source.volumeIcon(), !icon.isEmpty else { return Self.error(404, "This drive has no icon.") }
+        return DAVResponse(status: 200, headers: [("Content-Type", "image/icns"), ("Cache-Control", "no-store")],
+                           body: .data(icon))
     }
 
     // MARK: - Pieces
@@ -321,9 +354,13 @@ public struct FSResponder: Sendable {
         let id: String?
         let size: Int64
         let mtime: Double
+        /// When the file was made (its birth time), seconds since 1970.
+        let btime: Double
         let version: String
         let local: Bool
         let pending: Bool
+        /// Sent only when true, so every other entry reads as it always did.
+        let readOnly: Bool
 
         init(_ node: FSNode, local keptOffline: Set<String>) {
             name = FSResponder.wireName(node.name)
@@ -332,12 +369,15 @@ public struct FSResponder: Sendable {
             size = node.isFolder ? 0 : node.size
             let t = node.modified.timeIntervalSince1970
             mtime = t.isFinite ? t : 0
+            let b = node.created.timeIntervalSince1970
+            btime = b.isFinite ? b : mtime
             version = node.version
             local = !node.isFolder && (node.staged != nil || node.fileId.map(keptOffline.contains) == true)
             pending = node.pending
+            readOnly = node.readOnly
         }
 
-        enum CodingKeys: String, CodingKey { case name, type, id, size, mtime, version, local, pending }
+        enum CodingKeys: String, CodingKey { case name, type, id, size, mtime, btime, version, local, pending, readOnly }
 
         func encode(to encoder: Encoder) throws {
             var c = encoder.container(keyedBy: CodingKeys.self)
@@ -346,9 +386,11 @@ public struct FSResponder: Sendable {
             if let id { try c.encode(id, forKey: .id) } else { try c.encodeNil(forKey: .id) }
             try c.encode(size, forKey: .size)
             try c.encode(mtime, forKey: .mtime)
+            try c.encode(btime, forKey: .btime)
             try c.encode(version, forKey: .version)
             try c.encode(local, forKey: .local)
             try c.encode(pending, forKey: .pending)
+            if readOnly { try c.encode(true, forKey: .readOnly) }
         }
     }
 
@@ -458,7 +500,7 @@ public actor FSChangeLog {
         // Another question may have got here first, with this or a later
         // revision, while this one waited for the snapshot.
         if let view, let seen = seenRevision, snapshot.revision <= seen { return (generation, view) }
-        let fresh = FSView(index: snapshot.index, overlay: snapshot.overlay)
+        let fresh = FSView(index: snapshot.index, overlay: snapshot.overlay, collections: snapshot.collections)
         if let view {
             let changed = FSView.changedFolders(from: view, to: fresh)
             if !changed.isEmpty {

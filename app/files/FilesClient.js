@@ -1,6 +1,7 @@
 'use client';
 
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useTransition } from 'react';
+import { flushSync } from 'react-dom';
 import dynamic from 'next/dynamic';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { buildFacets, fileMatchesFacets, hasAnyFacet, deriveAuto, expiryState } from '@/lib/dam';
@@ -12,7 +13,10 @@ import FileList from '@/app/components/ui/FileList';
 import FilterPanel, { ActiveFilters, countActive } from '@/app/components/ui/FilterPanel';
 import InfoDialog from '@/app/components/ui/InfoDialog';
 import ShareDialog from '@/app/components/ShareDialog';
+import { useDownloadAs } from '@/app/components/download/DownloadAs';
 import { DriveList, DriveMembersDialog } from '@/app/components/Drives';
+import { LAST_DRIVE_COOKIE } from '@/lib/drive-access';
+import { heldList } from '@/lib/held-list';
 import NewDriveDialog from '@/app/components/drives/NewDriveDialog';
 import { useDeleteDrive } from '@/app/components/drives/DeleteDriveConfirm';
 import { modKey, isTyping } from '@/lib/keys';
@@ -27,7 +31,10 @@ import {
   parseLocalViews, withLocalView, legacyView, viewsForDrive, listingParams, isRecursive, normalizeDisplay,
 } from '@/lib/views';
 import { driveColor } from '@/lib/drive-color';
-import { coverChangeable } from '@/lib/media';
+import { coverChangeable, effectiveKind } from '@/lib/media';
+import { redrawOffered } from '@/lib/preview-jobs';
+import { probedNow } from '@/lib/decode-probe';
+import { isReviewableKind } from '@/lib/review';
 import UploadPanel from '@/app/components/ui/UploadPanel';
 import { useToast } from '@/app/components/ui/Toast';
 import { useConfirm } from '@/app/components/ui/Confirm';
@@ -37,10 +44,20 @@ import { MenuItem, MenuSeparator, MenuLabel } from '@/app/components/ui/Menu';
 import { useContextMenu } from '@/app/components/ui/ContextMenu';
 import useMarquee, { MarqueeRect } from '@/app/components/ui/useMarquee';
 import useMacApp from '@/app/components/useMacApp';
+import OfflineMark from '@/app/components/ui/OfflineMark';
+import { offlineMarks, keptWith } from '@/lib/offline-marks';
 import { canFor, canForSome } from './can-for';
-import { fileKey, folderKey, parseKey } from '@/lib/selection';
-import FolderDrop, { DRAG_FILES, DRAG_FOLDER, startFolderDrag } from './FolderDrop';
+import { fileKey, folderKey, parseKey, splitKeys } from '@/lib/selection';
+import FolderDrop, { DRAG_FILES, DRAG_FOLDER, DRAG_ITEMS, startFolderDrag } from './FolderDrop';
+import StarredFolders from './StarredFolders';
+import CollectionsList from './CollectionsList';
+import CollectionEditor from './CollectionEditor';
+import StrandedCollection from './StrandedCollection';
+import FolderMetaDialog from './FolderMetaDialog';
+import CollectionBar from './CollectionBar';
+import DragLayer, { beginDrag, paneDrop } from './DragPreview';
 import { FolderTiles, FolderRows, MAX_TILES } from './FolderItems';
+import { forgetFolderPreviews } from './useFolderPreview';
 import FilesHeader from './FilesHeader';
 import FilesToolbar, { MoreMenu } from './FilesToolbar';
 import DisplayPopover from './DisplayPopover';
@@ -51,7 +68,13 @@ import { isTouch } from './usePointerIntent';
 import {
   folderNameProblem, fileNameProblem, parentOf, baseName, isWithin, rebase, mapLimit, cleanFolder, folderStats, folderSummaries,
 } from '@/lib/folder-ops';
+import {
+  outermostFolders, planMove, sumSummaries, describeItems, deleteWords, movedWords, deletedWords,
+} from '@/lib/bulk-items';
 import Icon from '@/app/components/ui/Icon';
+import { startActivity, countOf } from '@/lib/activity';
+import { TRASH_RETENTION_DAYS } from '@/lib/storage-report';
+import { readNdjson, isNdjson } from '@/lib/ndjson';
 
 const useIsoLayoutEffect = typeof window === 'undefined' ? useEffect : useLayoutEffect;
 
@@ -103,6 +126,8 @@ const LAYOUT_CHOICES = [
 
 // What a view filtered to kinds of file calls them, for its empty state.
 const KIND_WORDS = { image: 'images', video: 'videos', audio: 'audio files', doc: 'documents', other: 'other files' };
+// A file's type as its card says it where there is no picture ("PDF").
+const kindLabel = (f) => deriveAuto(f).format || f.kind;
 
 // What a drag-to-select may not start on: anything with a press of its own.
 const MARQUEE_SKIP = [
@@ -119,6 +144,10 @@ const DOWNLOAD_ASK = 10;
 const DOWNLOAD_GAP_MS = 350;
 // Moves in flight at once: each is a copy and a delete in the bucket.
 const MOVE_PARALLEL = 6;
+// Files per restore request: what POST /api/files/trash/restore takes.
+const RESTORE_BATCH = 200;
+// Folders asked at once what a delete of them would take (?summary=).
+const SUMMARY_PARALLEL = 6;
 
 // Whether the filter panel was left open, and whether the sidebar is shown
 // (lib/views.js SIDEBAR_KEY), per browser.
@@ -171,8 +200,8 @@ const historyState = () => {
  * through everything beneath the folder instead (lib/views.js listingOpts,
  * which the server render uses too).
  */
-async function fetchListing({ filespaceId, folder, query, kinds, sort, flat = false }, after = null) {
-  const p = listingParams({ folder, query, kinds, sort, flat }, { filespaceId, cursor: after });
+async function fetchListing({ filespaceId, folder, query, kinds, sort, flat = false, collection = '' }, after = null) {
+  const p = listingParams({ folder, query, kinds, sort, flat }, { filespaceId, cursor: after, collection });
   const r = await fetch(`/api/files?${p}`);
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `Request failed (${r.status})`);
   const data = await r.json();
@@ -180,8 +209,19 @@ async function fetchListing({ filespaceId, folder, query, kinds, sort, flat = fa
 }
 
 /**
+ * The collections this page last knew, held for the document rather than
+ * the mount (lib/held-list.js — in the browser only): the router remounts
+ * the page on Back from a file with the props of an earlier render, and a
+ * list from that would drop every collection made since. A mount starts
+ * from what is held and asks again, and only the newest answer is shown.
+ */
+const heldCollections = heldList();
+
+/**
  * `drives` are the filespaces this person may open (listFilespacesForSpace);
- * `filespaceId` is the drive being shown ('' is All files).
+ * `filespaceId` is the drive being shown ('' is All files). `library` says
+ * whether there is an All files at all (lib/authz.js libraryOpen); without
+ * one the page is always a drive's, or — `noDrive` — says they are in none.
  *
  * `initial` is what the server already rendered (app/files/page.js): the
  * first page of the folder in the URL and the folder tree, so the directory
@@ -193,10 +233,15 @@ async function fetchListing({ filespaceId, folder, query, kinds, sort, flat = fa
  * `initialLocal`, and `initialLegacy` — the grid/list choice kept before
  * there were views); `views` the person's saved views they can still see;
  * `initialQuery` a search from the URL (?q=).
+ *
+ * `folderLinks` says the role may make a folder's links (public and password
+ * links: shares.public); without it the folder Share dialog only lists and
+ * revokes. The route decides again, the folder's drive and grants included.
  */
 export default function FilesClient({
-  flags, canWrite, schema: initialSchema, filespaceId, isAdmin = false,
-  drives = [], initial = null, initialFiltersOpen = false, initialSidebarOpen = true,
+  flags, canWrite, reviewLinks = false, folderLinks = false, schema: initialSchema, filespaceId, isAdmin = false,
+  library = true, noDrive = false, canMakeCollections: canMakeCollectionsHere = false, canTrash = false, viewer = null,
+  drives = [], initial = null, initialFiltersOpen = false, initialSidebarOpen = true, initialStars = [], initialCollections = [],
   view: initialViewDef = null, views: initialViews = [], initialLocal = {}, initialLegacy = null, initialQuery = '',
 }) {
   // Back from a file this page opened: the listing as it was left — every
@@ -229,6 +274,9 @@ export default function FilesClient({
   // survives a reload, and the browser's Back and Forward — the mouse's back
   // button, ⌘[ — walk between folders the way they do between pages.
   const folder = cleanFolder(searchParams.get('folder') || '');
+  // A collection open instead (?collection=): its files, from the whole of
+  // the drive, in place of a folder's (lib/collections.js).
+  const collectionId = searchParams.get('collection') || '';
 
   // ── The view ──────────────────────────────────────────────────────────────
   // What is on screen is a view (lib/views.js): one of the built-ins or one
@@ -268,20 +316,40 @@ export default function FilesClient({
   const [selected, setSelected] = useState(() => new Set());
   // The Mac app's offline and Finder actions, when running inside it.
   const mac = useMacApp();
+  // What it keeps offline, as marks on the cards, rows, folders and drives
+  // (lib/offline-marks.js). Nothing outside the app, where nothing is kept.
+  const marks = useMemo(
+    () => (mac.inApp ? offlineMarks({ pinned: mac.pinned, pinnedFolders: mac.pinnedFolders, driveId: filespaceId, drives }) : null),
+    [mac.inApp, mac.pinned, mac.pinnedFolders, filespaceId, drives],
+  );
+  const keptFolder = useCallback((path) => !!marks?.folder(path).kept, [marks]);
+  const keptDrive = useCallback((id) => !!marks?.drive(id), [marks]);
+  const keptFile = useCallback((f) => !!marks?.file(f), [marks]);
+  // "Kept offline with “Footage”" for a file its folder keeps, naming the
+  // drive when that is what is kept; null for one kept on its own.
+  const fileKeptWords = useCallback((f) => {
+    const by = marks?.fileKeptBy(f);
+    if (!by) return null;
+    const root = by.scope === 'library' ? 'All files' : drives.find((d) => `drive.${d.id}` === by.scope)?.name;
+    return keptWith(by.path, root);
+  }, [marks, drives]);
   const [uploadSnap, setUploadSnap] = useState(null);
   const [dragging, setDragging] = useState(false);
   // The facet filters live in a panel under the toolbar, open only while
   // someone is adjusting them; what is applied shows as chips beside Filters.
   const [filtersOpen, setFiltersOpen] = useState(!!initialFiltersOpen);
   const [sidebarOpen, setSidebarOpen] = useState(!!initialSidebarOpen);
+  // Their starred folders, in any drive (Starred folders, below).
+  const [stars, setStars] = useState(initialStars);
   const [addingField, setAddingField] = useState(false);
   // Save current view…, and Manage views…
   const [savingView, setSavingView] = useState(false);
   const [managingViews, setManagingViews] = useState(false);
   // What "Get info" is showing, if anything (InfoDialog).
   const [info, setInfo] = useState(null);
-  // The file the Share dialog is open for.
+  // The file the Share dialog is open for — or the folder (its path here).
   const [sharing, setSharing] = useState(null);
+  const [sharingFolder, setSharingFolder] = useState(null);
   // The video whose cover is being changed (CoverDialog).
   const [covering, setCovering] = useState(null);
   // Drives: the New drive dialog, and the drive whose members are open.
@@ -297,6 +365,8 @@ export default function FilesClient({
   const { prompt, promptElement } = usePrompt();
   const { pick, pickerElement } = useFolderPicker();
   const { openMenu, contextMenuElement } = useContextMenu();
+  // Download as… — another format or size (app/components/download/).
+  const downloadAs = useDownloadAs();
 
   const inputRef = useRef(null);
   const folderInputRef = useRef(null);
@@ -309,7 +379,7 @@ export default function FilesClient({
 
   // Which listing is on screen, as a key: the cache (lib/listing-cache.js)
   // and the server-rendered first page are both matched against it.
-  const currentKey = listingKey({ filespaceId, folder, query, kinds, sort, flat });
+  const currentKey = listingKey({ filespaceId, folder, query, kinds, sort, flat, collection: collectionId });
 
   /**
    * Fetch one page. `after` is the opaque cursor from the previous page; with
@@ -320,12 +390,12 @@ export default function FilesClient({
    */
   const fetchPage = useCallback(async (after = null, quiet = false) => {
     const token = ++requestRef.current;
-    const key = listingKey({ filespaceId, folder, query, kinds, sort, flat });
+    const key = listingKey({ filespaceId, folder, query, kinds, sort, flat, collection: collectionId });
     if (after) setLoadingMore(true);
     else if (!quiet) setLoading(true);
     setError(null);
     try {
-      const data = await fetchListing({ filespaceId, folder, query, kinds, sort, flat }, after);
+      const data = await fetchListing({ filespaceId, folder, query, kinds, sort, flat, collection: collectionId }, after);
       if (!after) listingCache.set(key, data);
       if (token !== requestRef.current) return; // superseded
       if (after) {
@@ -353,7 +423,7 @@ export default function FilesClient({
     } finally {
       if (token === requestRef.current) { setLoading(false); setLoadingMore(false); }
     }
-  }, [folder, query, kinds, sort, flat, filespaceId]);
+  }, [folder, query, kinds, sort, flat, filespaceId, collectionId]);
 
   const fetchPageRef = useRef(fetchPage);
   fetchPageRef.current = fetchPage;
@@ -421,6 +491,8 @@ export default function FilesClient({
 
   const loadFolders = useCallback(async () => {
     loadUsage();
+    // What changed the tree changed what the folders' previews show.
+    forgetFolderPreviews(filespaceId || '');
     try {
       const r = await fetch(`/api/files/folders${filespaceId ? `?filespace=${encodeURIComponent(filespaceId)}` : ''}`);
       if (!r.ok) return;
@@ -537,6 +609,9 @@ export default function FilesClient({
   const navigate = useCallback((path, { replace = false } = {}) => {
     const next = cleanFolder(path);
     const params = new URLSearchParams(window.location.search);
+    // Opening a folder leaves a collection for the folder.
+    const leaving = params.has('collection');
+    params.delete('collection');
     if (next) params.set('folder', next);
     else params.delete('folder');
     const qs = params.toString();
@@ -546,7 +621,7 @@ export default function FilesClient({
       window.history.replaceState({ onyxDepth: cur.depth, onyxFrom: cur.from }, '', url);
       return;
     }
-    if (next === folder) return;
+    if (next === folder && !leaving) return;
     window.history.pushState({ onyxDepth: cur.depth + 1, onyxFrom: folder }, '', url);
   }, [folder]);
 
@@ -642,7 +717,7 @@ export default function FilesClient({
   // the tree. Hidden while the listing is flattened or searched, or filtered
   // by metadata: those are a flat list across folders.
   const recursive = isRecursive({ flat, query });
-  const showTiles = !recursive && !hasAnyFacet(facets);
+  const showTiles = !recursive && !hasAnyFacet(facets) && !collectionId;
   const subfolders = useMemo(() => {
     const paths = new Set(folders.map((f) => f.folder));
     return folders.filter((f) => (paths.has(f.parent) ? f.parent : '') === folder);
@@ -714,11 +789,43 @@ export default function FilesClient({
     setCursor(null);
     if (view.builtin) keepBuiltin(view.id, { sort: next, display });
   };
+  // The morph in flight (changeDisplay), so a stale one cannot undo a newer.
+  const morphRef = useRef(null);
   const changeDisplay = (patch) => {
     const next = normalizeDisplay({ ...display, ...patch }, display);
-    if ((next.flatten && next.layout !== 'column') !== flat) setCursor(null);
-    setDisplay(next);
-    if (view.builtin) keepBuiltin(view.id, { sort, display: next });
+    const apply = () => {
+      if ((next.flatten && next.layout !== 'column') !== flat) setCursor(null);
+      setDisplay(next);
+      if (view.builtin) keepBuiltin(view.id, { sort, display: next });
+    };
+    // A change of layout morphs: the page as it is and as it becomes,
+    // crossfaded by a same-document view transition (two snapshots, one
+    // frame of work) where the browser has them and nobody asked for less
+    // motion. flushSync, so the new layout is in the DOM before the second
+    // snapshot; data-morphing on the pane keeps the new listing's own
+    // arrival (globals.css) out from under the crossfade. Anything else —
+    // a field, the thumbnail fit — is applied plainly.
+    const morph = next.layout !== display.layout
+      && typeof document.startViewTransition === 'function'
+      && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!morph) { apply(); return; }
+    const pane = paneRef.current;
+    pane?.setAttribute('data-morphing', '');
+    // Only the latest morph takes the attribute off again: a second switch
+    // skips the first transition, whose `finished` then settles at once —
+    // before the second's update has run — and would otherwise bare the
+    // listing the second one mounts.
+    const token = (morphRef.current = {});
+    const done = () => { if (morphRef.current === token) pane?.removeAttribute('data-morphing'); };
+    let transition;
+    try {
+      transition = document.startViewTransition(() => flushSync(apply));
+    } catch {
+      done();
+      apply();
+      return;
+    }
+    transition.finished.finally(done);
   };
   // The grid/list choice and columns from before views are All files'
   // starting point only until it is changed here: from then on its own
@@ -886,6 +993,9 @@ export default function FilesClient({
         filespaceId: live.current.filespaceId,
         resumeId: item.resumeId,
         ...opts,
+        // A file is recorded without waiting long for its previews; one that
+        // lands afterwards comes here, onto its tile if it is on screen.
+        onPreview: (f) => setFiles((prev) => prev.map((x) => (x.id === f.id ? mergeBackfilled(x, f) : x))),
       });
       // New tiles appear while the rest of the batch is still going, a
       // refresh every second or so rather than one per file.
@@ -920,6 +1030,17 @@ export default function FilesClient({
     const warn = (e) => { e.preventDefault(); e.returnValue = ''; };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
+  }, [uploadSnap?.running]);
+
+  // In Onyx for Mac, the app hears while files are going up, and stays out
+  // of App Nap meanwhile: with its window closed they would slow to a crawl.
+  const tellMac = mac.uploading;
+  useEffect(() => {
+    if (!uploadSnap?.running) return undefined;
+    tellMac(true);
+    return () => tellMac(false);
+  // Only as the queue starts and stops: `mac` is new each render, what it calls is not.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [uploadSnap?.running]);
 
   // `entries` are [{ file, dir }]; `dir` is relative to the current folder, so
@@ -962,6 +1083,11 @@ export default function FilesClient({
     e.preventDefault();
     dragDepth.current = 0;
     setDragging(false);
+    // A move let go on the page of a folder it sprang open, anywhere but
+    // on a folder of its own, goes into that folder — as a drop in a Finder
+    // window does (DragPreview).
+    const into = paneDrop();
+    if (into != null) { onTreeDrop(into, e); return; }
     if (!e.dataTransfer?.files?.length) return;
     if (!canWrite) { toast.error('Your role can view files here but not upload them.'); return; }
     // Taken synchronously: the DataTransfer is emptied once this returns.
@@ -970,6 +1096,62 @@ export default function FilesClient({
 
   const trashSelected = () => removeFiles([...selected]);
 
+  // Put trashed files back (POST /api/files/trash/restore), in the route's
+  // batches: the Undo after a delete, and a folder's "Restore files". The
+  // listing is read again after, so each comes back where — and as what —
+  // the server put it (beside a newer file that took its name, say).
+  const restoreFromTrash = async (ids) => {
+    let back = 0;
+    let failed = 0;
+    for (let i = 0; i < ids.length; i += RESTORE_BATCH) {
+      const r = await fetch('/api/files/trash/restore', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ids: ids.slice(i, i + RESTORE_BATCH) }),
+      }).catch(() => null);
+      const body = await r?.json().catch(() => ({}));
+      if (!r?.ok) { failed += Math.min(RESTORE_BATCH, ids.length - i); continue; }
+      back += (body.restored || []).filter((x) => x.restored).length;
+      failed += (body.failed || []).length;
+    }
+    load();
+    loadFolders();
+    if (failed) toast.error(`${failed} of ${ids.length} could not be restored. They are still in Trash.`);
+    else toast.success(`Restored ${back} file${back === 1 ? '' : 's'}.`);
+  };
+
+  // The deletes themselves, once they are agreed to — removeFiles' and a
+  // selection's with folders in it (deleteItemsUI). Gone from the page at
+  // once, rather than when the last answer is in: a large selection on a
+  // slow line still takes a moment, and nothing here needs to wait for it.
+  // One that could not be removed is back with the caller's reload, which
+  // says how many. → { failed, undoable }: undoable is only what the server
+  // says it put in the trash — never a file it deleted for good, whatever
+  // this page took the flag to be.
+  const runFileDeletes = async (ids) => {
+    const n = ids.length;
+    const one = n === 1 ? files.find((f) => f.id === ids[0]) : null;
+    const gone = new Set(ids);
+    setFiles((prev) => prev.filter((f) => !gone.has(f.id)));
+    setSelected((s) => { const next = new Set(s); ids.forEach((id) => next.delete(id)); return next; });
+    // The server decides trash-vs-purge from its own flag state.
+    const task = startActivity({
+      title: `Removing ${one ? `“${one.name}”` : `${n.toLocaleString()} files`}`,
+      done: 0, total: n, detail: countOf(0, n, 'files'),
+    });
+    let finished = 0;
+    const results = await Promise.all(ids.map((id) => fetch(`/api/files/${id}`, { method: 'DELETE' }).catch(() => null).then(async (r) => {
+      finished++;
+      task.update({ done: finished, detail: countOf(finished, n, 'files') });
+      return { id, ok: !!r?.ok, trashed: r?.ok ? (await r.json().catch(() => ({}))).trashed === true : false };
+    })));
+    task.end();
+    return {
+      failed: results.filter((r) => !r.ok).length,
+      undoable: results.filter((r) => r.ok && r.trashed).map((r) => r.id),
+    };
+  };
+
   // Remove files by id: the selection, or one file from its context menu.
   const removeFiles = async (ids) => {
     if (!ids.length) return;
@@ -977,22 +1159,24 @@ export default function FilesClient({
     const one = n === 1 ? files.find((f) => f.id === ids[0]) : null;
     const ok = await confirm({
       title: flags.trash
-        ? `Remove ${one ? `“${one.name}”` : `${n} files`} from the library?`
+        ? `Move ${one ? `“${one.name}”` : `${n} files`} to Trash?`
         : `Permanently delete ${one ? `“${one.name}”` : `${n} files`}?`,
       body: flags.trash
-        ? 'The row is hidden and the object is kept, so an admin can restore it from the database. There is no trash screen.'
+        ? `You can restore ${one ? 'it' : 'them'} from Trash for ${TRASH_RETENTION_DAYS} days.`
         : 'This cannot be undone.',
-      confirmLabel: 'Remove',
+      confirmLabel: flags.trash ? 'Move to Trash' : 'Delete',
+      destructive: !flags.trash,
     });
     if (!ok) return;
-    // The server decides trash-vs-purge from its own flag state.
-    const results = await Promise.all(ids.map((id) => fetch(`/api/files/${id}`, { method: 'DELETE' })));
-    const failed = results.filter((r) => !r.ok).length;
-    setSelected((s) => { const next = new Set(s); ids.forEach((id) => next.delete(id)); return next; });
+    const { failed, undoable } = await runFileDeletes(ids);
     load();
     loadFolders();
     if (failed) toast.error(`${failed} of ${n} could not be removed.`);
-    else toast.success(`${n} file${n === 1 ? '' : 's'} removed.`);
+    else if (undoable.length) {
+      toast.success(`${one ? `“${one.name}”` : `${n} files`} moved to Trash.`, {
+        action: { label: 'Undo', onClick: () => restoreFromTrash(undoable) },
+      });
+    } else toast.success(`${n} file${n === 1 ? '' : 's'} deleted.`);
   };
 
   // ── Folders ───────────────────────────────────────────────────────────────
@@ -1021,12 +1205,27 @@ export default function FilesClient({
     });
     if (created == null) return;
     await loadFolders();
-    navigate(joinFolder(parent, created));
+    // Stay in the folder that is open, as Finder does: the new one is
+    // selected where it now shows, not opened. (Made inside another folder,
+    // it is not in this pane, and nothing here moves.)
+    const k = folderKey(joinFolder(parent, created));
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const s = selRef.current;
+      if (s?.order.includes(k)) { s.setKeys([k], { anchor: k, focus: k }); s.focusItem(k); }
+    }));
     toast.success(`Folder “${created}” created.`);
   };
 
+  // A folder renamed, moved or deleted here takes its stars with it on the
+  // server (app/api/files/folders); the sidebar's copy does the same.
+  const here = filespaceId || '';
+  const followStars = (from, to) => setStars((prev) => prev
+    .map((s) => (s.driveId === here && isWithin(s.folder, from) ? { ...s, folder: to == null ? null : rebase(s.folder, from, to) } : s))
+    .filter((s, i, all) => s.folder != null && all.findIndex((t) => t.driveId === s.driveId && t.folder === s.folder) === i));
+
   // After a folder moves, anything that pointed into it follows.
   const followFolder = (from, to) => {
+    followStars(from, to);
     if (isWithin(folder, from)) navigate(rebase(folder, from, to), { replace: true });
     load();
     loadFolders();
@@ -1039,8 +1238,83 @@ export default function FilesClient({
     return notes.join(' ');
   };
 
+  // A folder rename or move, in as many calls as it takes: for a big folder
+  // the route copies what it can in one call and answers 202 `more`, and the
+  // next call carries on from the copies already made (app/api/files/folders
+  // PATCH, `resumable`). Each call streams its steps as it goes (`progress`,
+  // lib/ndjson.js) to onProgress({ phase, done, total }). A call cut off
+  // part-way is made again — its copies were noted, so none is made twice —
+  // unless it had got as far as the rename itself: then only tidying was
+  // left, and the move is done. Resolves { ok, status, body } for the answer.
+  const patchFolder = async (payload, onProgress) => {
+    let cuts = 0;
+    for (let round = 0; round < 200; round++) {
+      if (cuts) await new Promise((wake) => setTimeout(wake, 1000 * cuts));
+      let r;
+      try {
+        r = await fetch('/api/files/folders', {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ ...payload, filespaceId: fsBody, resumable: true, progress: true }),
+        });
+      } catch {
+        if (++cuts <= 3) continue;
+        return { ok: false, status: 0, body: { error: 'Could not reach Onyx. Check the connection, then try again: the move carries on where it stopped.' } };
+      }
+      if (!isNdjson(r)) {
+        const body = await r.json().catch(() => ({}));
+        return { ok: r.ok, status: r.status, body };
+      }
+      let renamed = false;
+      const answer = await readNdjson(r, (line) => {
+        if (line.phase === 'tidy') renamed = true;
+        onProgress?.(line);
+      });
+      if (!answer) {
+        if (renamed) return { ok: true, status: 200, body: { from: payload.from, to: payload.to } };
+        if (++cuts <= 3) continue;
+        return { ok: false, status: 504, body: { error: 'The move keeps being cut off. Try again: it carries on where it stopped.' } };
+      }
+      const { status, body = {} } = answer;
+      if (status === 202 && body.more) {
+        cuts = 0;
+        onProgress?.({ phase: 'copy', done: body.copied, total: body.total });
+        continue;
+      }
+      return { ok: status >= 200 && status < 300, status, body };
+    }
+    return { ok: false, status: 504, body: { error: 'The folder is taking too long to move. Try again: it carries on where it stopped.' } };
+  };
+
+  // A folder move or rename in the activity panel (lib/activity.js): the
+  // step it is on, and how far the copying — the part that takes the time —
+  // has got. `step` is patchFolder's onProgress.
+  const folderTask = (title) => {
+    const task = startActivity({ title, detail: 'Starting…' });
+    let copying = null;
+    return {
+      step: ({ phase, done, total }) => {
+        if (phase === 'check') task.update({ detail: `Checking ${countOf(done, total, 'files')}`, done: copying?.done ?? null, total: copying?.total ?? null });
+        else if (phase === 'copy') { copying = { done, total }; task.update({ detail: `Copying ${countOf(done, total, 'files')}`, done, total }); }
+        else if (phase === 'catalog') task.update({ detail: 'Updating the library…', done: 1, total: 1 });
+        else if (phase === 'tidy') task.update({ detail: `Removing the originals · ${countOf(done, total)}`, done: 1, total: 1 });
+      },
+      end: () => task.end(),
+    };
+  };
+
+  // Files the library doesn't list are already where the folder is going
+  // (409 `occupied`) — most likely left by an earlier move of it that
+  // stopped before it finished. Whether to replace them is the person's call.
+  const replaceOccupied = (body) => confirm({
+    title: `Replace ${body.occupied === 1 ? 'a file' : `${body.occupied.toLocaleString()} files`} already in “${baseName(body.to)}”?`,
+    body: `${body.occupied === 1 ? 'A file is' : `${body.occupied.toLocaleString()} files are`} already stored at “${body.to}” but not in the library — most likely left there by an earlier move of this folder that didn't finish. Replacing ${body.occupied === 1 ? 'it' : 'them'} with the files being moved finishes the move.`,
+    confirmLabel: 'Replace and move',
+  });
+
   const renameFolderUI = async (path) => {
     let result = null;
+    let occupied = null;
     const name = await prompt({
       title: 'Rename folder',
       label: 'Name',
@@ -1049,48 +1323,111 @@ export default function FilesClient({
       validate: folderNameProblem,
       submit: async (next) => {
         if (next === baseName(path)) return null;
-        const r = await fetch('/api/files/folders', {
-          method: 'PATCH',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ from: path, to: joinFolder(parentOf(path), next), filespaceId: fsBody }),
-        });
-        const body = await r.json().catch(() => ({}));
-        if (!r.ok) return body.error || `Could not rename the folder (HTTP ${r.status}).`;
+        const task = folderTask(`Renaming “${baseName(path)}” to “${next}”`);
+        const { ok, status, body } = await patchFolder({ from: path, to: joinFolder(parentOf(path), next) }, task.step).finally(task.end);
+        // Asked once this dialog has closed.
+        if (body.code === 'occupied') { occupied = body; return null; }
+        if (!ok) return body.error || `Could not rename the folder (HTTP ${status}).`;
         result = body;
         return null;
       },
     });
-    if (name == null || !result) return;
+    if (name == null) return;
+    if (occupied) {
+      if (!(await replaceOccupied(occupied))) return;
+      const task = folderTask(`Renaming “${baseName(path)}” to “${name}”`);
+      const { ok, status, body } = await patchFolder({ from: path, to: occupied.to, replace: true }, task.step).finally(task.end);
+      if (!ok) { toast.error(body.error || `Could not rename the folder (HTTP ${status}).`); return; }
+      result = body;
+    }
+    if (!result) return;
     followFolder(path, result.to);
     const note = describeRename(result);
     note ? toast.error(`Renamed to “${name}”. ${note}`) : toast.success(`Renamed to “${name}”.`);
   };
 
+  // One folder's move into `dest`, asking first about anything already
+  // stored where it is going (replaceOccupied) — the move itself, for
+  // moveFolderTo and a selection's (moveItems), which reload and say how it
+  // went once for everything they moved. → { ok, to, body, error }, with
+  // `declined` when they kept what was there and nothing moved.
+  const runFolderMove = async (path, dest) => {
+    const to = joinFolder(dest, baseName(path));
+    const where = dest || rootName;
+    const run = (extra) => {
+      const task = folderTask(`Moving “${baseName(path)}” to ${where}`);
+      return patchFolder({ from: path, to, ...extra }, task.step).finally(task.end);
+    };
+    let { ok, status, body } = await run();
+    if (body.code === 'occupied') {
+      if (!(await replaceOccupied(body))) return { ok: false, declined: true, to, body };
+      ({ ok, status, body } = await run({ replace: true }));
+    }
+    return { ok, to, body, error: ok ? null : body.error || `Could not move the folder (HTTP ${status}).` };
+  };
+
   const moveFolderTo = async (path, dest) => {
     const to = joinFolder(dest, baseName(path));
     if (to === path || isWithin(dest, path)) return;
-    const r = await fetch('/api/files/folders', {
-      method: 'PATCH',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ from: path, to, filespaceId: fsBody }),
-    });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) { toast.error(body.error || `Could not move the folder (HTTP ${r.status}).`); return; }
+    const where = dest || rootName;
+    const { ok, body, error, declined } = await runFolderMove(path, dest);
+    if (declined) return;
+    if (!ok) { toast.error(error); return; }
     followFolder(path, to);
     const note = describeRename(body);
-    const where = dest || 'All files';
     note ? toast.error(`Moved “${baseName(path)}” to ${where}. ${note}`) : toast.success(`Moved “${baseName(path)}” to ${where}.`);
   };
 
   const moveFolderUI = async (path) => {
-    const dest = await pick({ title: `Move “${baseName(path)}”`, folders, exclude: path, current: parentOf(path) });
+    const dest = await pick({ title: `Move “${baseName(path)}”`, folders, exclude: path, current: parentOf(path), rootName });
     if (dest != null) await moveFolderTo(path, dest);
   };
 
-  const deleteFolderUI = async (path) => {
-    const r = await fetch(`/api/files/folders?summary=${encodeURIComponent(path)}${fsQuery}`);
+  // What a delete of the folder would take, as its confirmation states it
+  // (GET ?summary=). → { ok, sum } or { ok: false, error }.
+  const folderSummary = async (path) => {
+    const r = await fetch(`/api/files/folders?summary=${encodeURIComponent(path)}${fsQuery}`).catch(() => null);
+    if (!r) return { ok: false, error: 'Could not reach Onyx.' };
     const sum = await r.json().catch(() => ({}));
-    if (!r.ok) { toast.error(sum.error || `Could not read the folder (HTTP ${r.status}).`); return; }
+    return r.ok ? { ok: true, sum } : { ok: false, error: sum.error || `Could not read the folder (HTTP ${r.status}).` };
+  };
+
+  // One folder's delete, once it is agreed to: the server trashes a batch per
+  // call and says whether there is more. `total` is how many files the
+  // summary said it holds, for the activity panel's count. → { deleted,
+  // failed, error, trashedIds } — the folder stays when anything failed.
+  const runFolderDelete = async (path, total = 0) => {
+    let deleted = 0;
+    let failed = 0;
+    let lastError = null;
+    const trashedIds = [];
+    const task = startActivity({
+      title: `Deleting “${baseName(path)}”`,
+      ...(total ? { done: 0, total, detail: countOf(0, total, 'files') } : {}),
+    });
+    try {
+      for (let round = 0; round < 1000; round++) {
+        const d = await fetch(`/api/files/folders?name=${encodeURIComponent(path)}${fsQuery}`, { method: 'DELETE' }).catch(() => null);
+        if (!d) { lastError = 'Could not reach Onyx.'; break; }
+        const body = await d.json().catch(() => ({}));
+        if (!d.ok) { lastError = body.error || `HTTP ${d.status}`; break; }
+        deleted += body.deleted || 0;
+        if (Array.isArray(body.trashedIds)) trashedIds.push(...body.trashedIds);
+        failed = body.failed || 0;
+        lastError = body.error;
+        if (total) task.update({ done: Math.min(deleted, total), detail: countOf(Math.min(deleted, total), total, 'files') });
+        if (!body.more || !body.deleted) break;
+      }
+    } finally {
+      task.end();
+    }
+    return { deleted, failed, error: lastError || null, trashedIds };
+  };
+
+  const deleteFolderUI = async (path) => {
+    const read = await folderSummary(path);
+    if (!read.ok) { toast.error(read.error); return; }
+    const { sum } = read;
     const parts = [];
     if (sum.files) parts.push(`${sum.files} file${sum.files === 1 ? '' : 's'}`);
     if (sum.folders) parts.push(`${sum.folders} subfolder${sum.folders === 1 ? '' : 's'}`);
@@ -1100,7 +1437,7 @@ export default function FilesClient({
       body: [
         inside
           ? (flags.trash
-            ? `It holds ${inside}. They are removed from the library; the stored files are moved aside, not destroyed, so an admin can restore them from the database.`
+            ? `It holds ${inside}. The files go to Trash, where you can restore them for ${TRASH_RETENTION_DAYS} days; the folder’s own tags, notes and stars are not kept.`
             : `It holds ${inside}, which will be permanently deleted. This cannot be undone.`)
           : 'The folder is empty.',
         sum.outside ? `${sum.outside} file${sum.outside === 1 ? '' : 's'} from another filespace at this path will stay.` : '',
@@ -1108,57 +1445,77 @@ export default function FilesClient({
       confirmLabel: 'Delete folder',
     });
     if (!ok) return;
-    let deleted = 0;
-    let failed = 0;
-    let lastError = null;
-    // The server trashes a batch per call and says whether there is more.
-    for (let round = 0; round < 1000; round++) {
-      const d = await fetch(`/api/files/folders?name=${encodeURIComponent(path)}${fsQuery}`, { method: 'DELETE' });
-      const body = await d.json().catch(() => ({}));
-      if (!d.ok) { lastError = body.error || `HTTP ${d.status}`; break; }
-      deleted += body.deleted || 0;
-      failed = body.failed || 0;
-      lastError = body.error;
-      if (!body.more || !body.deleted) break;
-    }
+    const { deleted, failed, error: lastError, trashedIds } = await runFolderDelete(path, sum.files || 0);
+    if (!failed && !lastError) followStars(path, null);
     if (isWithin(folder, path) && !failed && !lastError) navigate(parentOf(path), { replace: true });
     load();
     loadFolders();
     if (failed || (lastError && !deleted)) toast.error(`${failed ? `${failed} file${failed === 1 ? '' : 's'} could not be removed, so the folder stays.` : ''} ${lastError || ''}`.trim());
-    else toast.success(`Deleted “${baseName(path)}”${deleted ? ` and ${deleted} file${deleted === 1 ? '' : 's'}` : ''}.`);
+    else {
+      // Not "Undo": the files come back, and the folder with them, but not
+      // its own tags, notes or stars, which went with its rows.
+      toast.success(`Deleted “${baseName(path)}”${deleted ? ` and moved ${deleted} file${deleted === 1 ? '' : 's'} to Trash` : ''}.`, trashedIds.length
+        ? { action: { label: 'Restore files', onClick: () => restoreFromTrash(trashedIds) } }
+        : undefined);
+    }
   };
 
   // Move files one request each, a few at a time: PATCH /api/files/[id]
-  // moves the object and the row together and refuses to do half.
-  const moveFiles = async (ids, dest) => {
+  // moves the object and the row together and refuses to do half. The moves
+  // themselves, for moveFiles and a selection's with folders (moveItems):
+  // those already in `dest` are left out. → { tried, failed, catalogOnly,
+  // firstError }.
+  const runFileMoves = async (ids, dest) => {
     const list = ids.filter((id) => files.find((f) => f.id === id)?.folder !== dest);
-    if (!list.length) return;
+    if (!list.length) return { tried: 0, failed: 0, catalogOnly: 0, firstError: null };
     let failed = 0;
     let catalogOnly = 0;
     let firstError = null;
     // A big move takes a while — each file is a copy and a delete in the
-    // bucket — so it says it is happening rather than looking stuck.
-    const note = list.length > 20
-      ? toast.push(`Moving ${list.length.toLocaleString()} files to ${dest || rootName}…`, { duration: 0 })
-      : null;
-    await mapLimit(list, MOVE_PARALLEL, async (id) => {
-      const r = await fetch(`/api/files/${id}`, {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ folder: dest, filespaceId: fsBody }),
-      });
-      const body = await r.json().catch(() => ({}));
-      if (!r.ok) { failed++; firstError ||= body.error || `HTTP ${r.status}`; }
-      else if (body.objectMoved === false) catalogOnly++;
+    // bucket — so it shows how far along it is (lib/activity.js).
+    const one = list.length === 1 ? files.find((f) => f.id === list[0]) : null;
+    const task = startActivity({
+      title: `Moving ${one ? `“${one.name}”` : `${list.length.toLocaleString()} files`} to ${dest || rootName}`,
+      done: 0, total: list.length, detail: countOf(0, list.length, 'files'),
     });
-    if (note) toast.dismiss(note);
+    let finished = 0;
+    try {
+      await mapLimit(list, MOVE_PARALLEL, async (id) => {
+        try {
+          const r = await fetch(`/api/files/${id}`, {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ folder: dest, filespaceId: fsBody }),
+          }).catch(() => null);
+          if (!r) { failed++; firstError ||= 'Could not reach Onyx.'; return; }
+          const body = await r.json().catch(() => ({}));
+          if (!r.ok) { failed++; firstError ||= body.error || `HTTP ${r.status}`; }
+          else if (body.objectMoved === false) catalogOnly++;
+        } finally {
+          finished++;
+          task.update({ done: finished, detail: countOf(finished, list.length, 'files') });
+        }
+      });
+    } finally {
+      task.end();
+    }
+    return { tried: list.length, failed, catalogOnly, firstError };
+  };
+
+  // A stored file the move could not take along stays where it is, though
+  // the library now lists it in `where` (objectMoved: false).
+  const catalogOnlyWords = (n) => `${n} stored file${n === 1 ? '' : 's'} could not be moved from here: open its filespace to move it.`;
+
+  const moveFiles = async (ids, dest) => {
+    const { tried, failed, catalogOnly, firstError } = await runFileMoves(ids, dest);
+    if (!tried) return;
     setSelected(new Set());
     load();
     loadFolders();
-    const n = list.length - failed;
+    const n = tried - failed;
     const where = dest || rootName;
-    if (failed) toast.error(`${failed} of ${list.length} could not be moved. ${firstError}`);
-    else if (catalogOnly) toast.error(`Moved ${n} to ${where}, but ${catalogOnly} stored file${catalogOnly === 1 ? '' : 's'} could not be moved from here: open its filespace to move it.`);
+    if (failed) toast.error(`${failed} of ${tried} could not be moved. ${firstError}`);
+    else if (catalogOnly) toast.error(`Moved ${n} to ${where}, but ${catalogOnlyWords(catalogOnly)}`);
     else toast.success(`Moved ${n} file${n === 1 ? '' : 's'} to ${where}.`);
   };
 
@@ -1168,8 +1525,111 @@ export default function FilesClient({
     const n = ids.length;
     if (!n) return;
     const one = n === 1 ? files.find((f) => f.id === ids[0]) : null;
-    const dest = await pick({ title: one ? `Move “${one.name}”` : `Move ${n} files`, folders, current: one ? one.folder || '' : folder || '' });
+    const dest = await pick({ title: one ? `Move “${one.name}”` : `Move ${n} files`, folders, current: one ? one.folder || '' : folder || '', rootName });
     if (dest != null) await moveFiles(ids, dest);
+  };
+
+  // ── A selection with folders in it ────────────────────────────────────────
+  // Several folders, or folders and files, picked in the pane: Move and
+  // Delete act on all of it at once. Each folder still goes through the
+  // route a single folder takes (PATCH and DELETE /api/files/folders, which
+  // keep a drive's boundary and take a folder's stars along), one after
+  // another: each is a resumable copy that may stop to ask about what is
+  // already where it is going, and two of those at once would be a muddle.
+  // The files go as a selection of files does. One confirmation, one word
+  // on how it went, and the selection is let go of. The arithmetic is
+  // lib/bulk-items.js. A single item goes the way it always has.
+
+  // A server's error as a sentence of the toast, whether or not it ended one.
+  const asSentence = (s) => (/[.!?…]$/.test(s) ? s : `${s}.`);
+
+  // Folders and files into `dest` together: Move… on a selection, or a drag of one.
+  const moveItems = async (paths, ids, dest) => {
+    const where = dest || rootName;
+    const plan = planMove(paths, dest);
+    // Refused whole, as a drop on one of them is (the picker never offers it).
+    if (plan.into.length) { toast.error(`“${baseName(plan.into[0])}” cannot go into itself.`); return; }
+    let moved = 0;
+    const problems = [];
+    for (const path of plan.move) {
+      const r = await runFolderMove(path, dest);
+      if (r.declined) continue;
+      if (!r.ok) { problems.push(asSentence(`“${baseName(path)}” could not be moved: ${r.error}`)); continue; }
+      moved++;
+      followStars(path, r.to);
+      if (isWithin(folder, path)) navigate(rebase(folder, path, r.to), { replace: true });
+      const note = describeRename(r.body);
+      if (note) problems.push(note);
+    }
+    const f = ids.length ? await runFileMoves(ids, dest) : { tried: 0, failed: 0, catalogOnly: 0, firstError: null };
+    if (f.failed) problems.push(asSentence(`${f.failed} of ${f.tried} files could not be moved: ${f.firstError}`));
+    if (f.catalogOnly) problems.push(catalogOnlyWords(f.catalogOnly));
+    sel.clear();
+    load();
+    loadFolders();
+    const done = movedWords({ folders: [moved, plan.move.length], files: [f.tried - f.failed, f.tried] }, where);
+    const said = [done, ...problems].filter(Boolean).join(' ');
+    if (!said) return;
+    problems.length ? toast.error(said) : toast.success(said);
+  };
+
+  const moveItemsUI = async (paths, ids) => {
+    if (paths.length === 1 && !ids.length) { await moveFolderUI(paths[0]); return; }
+    if (!paths.length) { await moveFilesUI(ids); return; }
+    const dest = await pick({
+      title: `Move ${describeItems({ folders: paths.length, files: ids.length }, { exact: true })}`,
+      folders, exclude: paths, current: folder || '', rootName,
+    });
+    if (dest != null) await moveItems(paths, ids, dest);
+  };
+
+  const deleteItemsUI = async (paths, ids) => {
+    if (paths.length === 1 && !ids.length) { await deleteFolderUI(paths[0]); return; }
+    if (!paths.length) { await removeFiles(ids); return; }
+    const tops = outermostFolders(paths);
+    // What each would take, asked of them together: they are only reads.
+    const reads = await mapLimit(tops, SUMMARY_PARALLEL, folderSummary);
+    const refused = reads.findIndex((r) => !r.ok);
+    if (refused >= 0) { toast.error(asSentence(`Nothing was deleted. “${baseName(tops[refused])}”: ${reads[refused].error}`)); return; }
+    const sums = reads.map((r) => r.sum);
+    const words = deleteWords({
+      folders: tops.length, files: ids.length, inside: sumSummaries(sums), trash: !!flags.trash, days: TRASH_RETENTION_DAYS,
+    });
+    const ok = await confirm({ ...words, destructive: !flags.trash });
+    if (!ok) return;
+    let gone = 0;
+    let removed = 0;
+    const problems = [];
+    const trashed = [];
+    for (const [i, path] of tops.entries()) {
+      const r = await runFolderDelete(path, sums[i].files || 0);
+      removed += r.deleted;
+      trashed.push(...r.trashedIds);
+      if (r.failed || r.error) {
+        problems.push(r.failed
+          ? `In “${baseName(path)}”, ${r.failed} file${r.failed === 1 ? '' : 's'} could not be removed, so the folder stays.`
+          : asSentence(`“${baseName(path)}” could not be deleted: ${r.error}`));
+        continue;
+      }
+      gone++;
+      followStars(path, null);
+      if (isWithin(folder, path)) navigate(parentOf(path), { replace: true });
+    }
+    if (ids.length) {
+      const d = await runFileDeletes(ids);
+      removed += ids.length - d.failed;
+      trashed.push(...d.undoable);
+      if (d.failed) problems.push(`${d.failed} of ${ids.length} files could not be removed.`);
+    }
+    sel.clear();
+    load();
+    loadFolders();
+    const done = deletedWords({ folders: [gone, tops.length], files: removed, trash: trashed.length > 0 });
+    const said = [done, ...problems].filter(Boolean).join(' ');
+    // Not "Undo": the files come back, and their folders with them, but not
+    // the folders' own tags, notes or stars, which went with their rows.
+    const restore = trashed.length ? { action: { label: 'Restore files', onClick: () => restoreFromTrash(trashed) } } : undefined;
+    problems.length ? toast.error(said, restore) : toast.success(said, restore);
   };
 
   // Renames the stored object too when it can (PATCH moves the key), so a
@@ -1214,40 +1674,92 @@ export default function FilesClient({
     a.remove();
   };
 
+  // Regenerate thumbnail: every preview of one file drawn again from its
+  // original, in this browser (lib/thumbnail-regen.js, loaded when first
+  // used), then folded into its tile. Once at a time per file.
+  const redrawingRef = useRef(new Set());
+  const regenerateThumbnail = async (f) => {
+    if (redrawingRef.current.has(f.id)) return;
+    redrawingRef.current.add(f.id);
+    const task = startActivity({ title: `Redrawing the thumbnail of “${f.name}”` });
+    try {
+      const { redrawThumbnail, mergeRedrawn } = await import('@/lib/thumbnail-regen');
+      const row = await redrawThumbnail(f);
+      setFiles((prev) => prev.map((x) => (x.id === row.id ? mergeRedrawn(x, row) : x)));
+      listingCache.clear();
+      toast.success(`Redrew the thumbnail of “${f.name}”.`);
+    } catch (e) {
+      toast.error(e?.message || 'Could not redraw the thumbnail.');
+    } finally {
+      task.end();
+      redrawingRef.current.delete(f.id);
+    }
+  };
+
   // A card drag carries the whole selection when the card is part of it, and
   // says so: dragging a hundred files under the image of one reads as
-  // dragging one. A card outside the selection is selected on its own and
-  // dragged alone, as in Finder. Stable, reading the selection through a
+  // dragging one — the picture that follows the pointer is a stack with a
+  // count (DragPreview). A card outside the selection is selected on its own
+  // and dragged alone, as in Finder. Stable, reading the selection through a
   // ref, so the memoized cards are not re-rendered for it.
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
+  // The folders of the selection go too (DRAG_ITEMS), beside the files.
   const onDragFile = useCallback((e, key) => {
     const id = parseKey(key)?.id;
-    const f = filesRef.current.find((x) => String(x.id) === id);
+    const all = filesRef.current;
+    const f = all.find((x) => String(x.id) === id);
     if (!f) return;
     const cur = selectedRef.current;
     const ids = cur.has(f.id) ? [...cur] : [f.id];
+    const paths = cur.has(f.id) ? [...(selRef.current?.selectedFolders || [])] : [];
     if (!cur.has(f.id)) selRef.current?.setKeys([key]);
+    const count = ids.length + paths.length;
     e.dataTransfer.setData(DRAG_FILES, JSON.stringify(ids));
-    e.dataTransfer.setData('text/plain', ids.length === 1 ? f.name : `${ids.length} files`);
+    if (paths.length) e.dataTransfer.setData(DRAG_ITEMS, JSON.stringify({ folders: paths, files: ids }));
+    e.dataTransfer.setData('text/plain', count === 1 ? f.name : paths.length ? `${count} items` : `${count} files`);
     e.dataTransfer.effectAllowed = 'move';
-    if (ids.length > 1 && e.dataTransfer.setDragImage) {
-      const badge = document.createElement('div');
-      badge.className = 'drag-badge';
-      badge.textContent = `Moving ${ids.length.toLocaleString()} files`;
-      document.body.appendChild(badge);
-      e.dataTransfer.setDragImage(badge, 18, 18);
-      // The browser snapshots it during this event; it can go right after.
-      setTimeout(() => badge.remove(), 0);
-    }
+    const moving = new Set(ids);
+    beginDrag(e, { kind: 'files', ids, paths, rows: all.filter((x) => moving.has(x.id)), label: kindLabel });
   }, []);
 
-  // Something dropped on a folder in the tree: files or a folder from inside
-  // the library move there; files from the desktop upload into it.
+  // A folder item's drag, by the same rule as a card's: one that is part of
+  // the selection carries all of it — its other folders and its files — and
+  // one outside it is selected on its own and dragged alone.
+  const onDragFolder = useCallback((e, key) => {
+    const path = parseKey(key)?.id;
+    const s = selRef.current;
+    if (!path || !s) return;
+    if (!s.keys.has(key)) {
+      s.setKeys([key]);
+      startFolderDrag(e, path);
+      return;
+    }
+    const { files: fset, folders: dset } = splitKeys(s.keys);
+    const ids = [...fset];
+    const moving = new Set(ids);
+    // The grabbed folder first: the chip shows its name.
+    startFolderDrag(e, path, {
+      paths: [path, ...[...dset].filter((p) => p !== path)],
+      ids,
+      rows: filesRef.current.filter((x) => moving.has(String(x.id))),
+    });
+  }, []);
+
+  // Something dropped on a folder in the tree: files or folders from inside
+  // the library move there — a selection's together (DRAG_ITEMS); files
+  // from the desktop upload into it.
   const onTreeDrop = (target, e) => {
     const dt = e.dataTransfer;
     const types = [...(dt?.types || [])];
-    if (types.includes(DRAG_FILES)) {
+    if (types.includes(DRAG_ITEMS)) {
+      let items = null;
+      try { items = JSON.parse(dt.getData(DRAG_ITEMS)); } catch {}
+      const paths = Array.isArray(items?.folders) ? items.folders.filter((p) => typeof p === 'string' && p) : [];
+      const ids = Array.isArray(items?.files) ? items.files.filter((id) => typeof id === 'string' && id) : [];
+      if (paths.length) moveItems(paths, ids, target);
+      else if (ids.length) moveFiles(ids, target);
+    } else if (types.includes(DRAG_FILES)) {
       let ids = [];
       try { ids = JSON.parse(dt.getData(DRAG_FILES)); } catch {}
       if (ids.length) moveFiles(ids, target);
@@ -1290,8 +1802,8 @@ export default function FilesClient({
       }
     }
     const pick = hasAnyFacet(facets) ? rows.filter((f) => fileMatchesFacets(f, facets, schema)) : rows;
-    // Every folder shown too, as Finder's ⌘A does; the file actions still
-    // say how many files they act on.
+    // Every folder shown too, as Finder's ⌘A does, and the selection's
+    // Move and Delete take them along.
     sel.setKeys([...itemFolders.map((f) => folderKey(f.folder)), ...pick.map((f) => fileKey(f.id))]);
     if (after) toast.success(`Selected the first ${pick.length.toLocaleString()}. Move them, then select all again for the rest.`);
   };
@@ -1306,6 +1818,83 @@ export default function FilesClient({
   const infoForFolder = (path) => setInfo({
     type: 'folder', path, stats: folderStats(folders, path), canOpen: path !== folder,
   });
+  // Several folders, and any files picked with them: what they hold in all.
+  const infoForItems = (paths, ids) => {
+    const stats = outermostFolders(paths).map((p) => folderStats(folders, p));
+    setInfo({
+      type: 'items',
+      folders: paths,
+      files: files.filter((f) => ids.includes(f.id)),
+      total: stats.reduce((n, s) => n + s.total, 0),
+      nested: stats.reduce((n, s) => n + s.nested, 0),
+    });
+  };
+  // ⌘I, the toolbar's and the palette's Get info: what is selected — files,
+  // folders or both — else the file with focus, else the open folder.
+  const infoForSelection = (focused = null) => {
+    const paths = [...sel.selectedFolders];
+    const ids = [...selected];
+    if (paths.length === 1 && !ids.length) infoForFolder(paths[0]);
+    else if (paths.length) infoForItems(paths, ids);
+    else if (ids.length) infoForFiles(ids);
+    else if (focused) infoForFiles([focused]);
+    else infoForFolder(folder);
+  };
+
+  // Keeping offline, in the Mac app. A file or folder that a kept folder
+  // already keeps says so instead of offering to keep it: letting go of it
+  // alone would change nothing, since it goes with the folder.
+  const fileOfflineItem = (f) => {
+    const words = fileKeptWords(f);
+    if (words) return { label: words, disabled: true };
+    return mac.pinned.has(f.id)
+      ? { label: 'Remove offline copy', onSelect: () => mac.unpinFiles([f.id], filespaceId) }
+      : { label: 'Keep offline on this Mac', onSelect: () => mac.pinFiles([f.id], filespaceId) };
+  };
+  const filesOfflineItem = (ids) => {
+    const byId = new Map(files.map((x) => [x.id, x]));
+    // Those a folder keeps are its to let go of; only the rest are changed.
+    const own = ids.filter((id) => !(byId.has(id) && fileKeptWords(byId.get(id))));
+    if (!own.length) return { label: 'Kept offline with their folders', disabled: true };
+    const toKeep = own.filter((id) => !mac.pinned.has(id));
+    return toKeep.length
+      ? { label: `Keep ${toKeep.length} ${toKeep.length === 1 ? 'file' : 'files'} offline on this Mac`, onSelect: () => mac.pinFiles(toKeep, filespaceId) }
+      : { label: `Remove ${own.length} offline ${own.length === 1 ? 'copy' : 'copies'}`, onSelect: () => mac.unpinFiles(own, filespaceId) };
+  };
+  const folderOfflineItem = (path) => {
+    const { kept, by } = marks?.folder(path) || { kept: false, by: null };
+    if (kept && by !== path) return { label: keptWith(by, rootName), disabled: true };
+    return kept
+      ? { label: 'Remove offline copies', onSelect: () => mac.pinFolder(path, filespaceId, false) }
+      : { label: 'Keep folder offline on this Mac', onSelect: () => mac.pinFolder(path, filespaceId, true) };
+  };
+  // Several folders and files: keeps what is not kept yet, or — when all of
+  // it is — lets go of it all. As for one, a folder or file that a kept
+  // folder above it keeps is that folder's to let go of, and is left alone.
+  const itemsOfflineItem = (paths, ids) => {
+    const byId = new Map(files.map((x) => [x.id, x]));
+    const ownFolders = paths.filter((p) => { const m = marks?.folder(p); return !m?.kept || m.by === p; });
+    const ownFiles = ids.filter((id) => !(byId.has(id) && fileKeptWords(byId.get(id))));
+    if (!ownFolders.length && !ownFiles.length) return { label: 'Kept offline with their folders', disabled: true };
+    const keepFolders = ownFolders.filter((p) => !marks?.folder(p).kept);
+    const keepFiles = ownFiles.filter((id) => !mac.pinned.has(id));
+    if (keepFolders.length || keepFiles.length) {
+      return {
+        label: `Keep ${describeItems({ folders: keepFolders.length, files: keepFiles.length })} offline on this Mac`,
+        onSelect: () => {
+          keepFolders.forEach((p) => mac.pinFolder(p, filespaceId, true));
+          if (keepFiles.length) mac.pinFiles(keepFiles, filespaceId);
+        },
+      };
+    }
+    return {
+      label: 'Remove offline copies',
+      onSelect: () => {
+        ownFolders.forEach((p) => mac.pinFolder(p, filespaceId, false));
+        if (ownFiles.length) mac.unpinFiles(ownFiles, filespaceId);
+      },
+    };
+  };
 
   // Per file, the server's word on what may be done to it (./can-for.js):
   // a Member is not offered Rename on a colleague's file the route refuses.
@@ -1314,16 +1903,13 @@ export default function FilesClient({
   const fileMenu = (f, selNow = selected) => {
     const many = selNow.has(f.id) && selNow.size > 1 ? [...selNow] : null;
     if (many) {
-      const allPinned = many.every((id) => mac.pinned.has(id));
       const canMove = canForSome(many, files, 'edit', { canWrite });
       const canDelete = canForSome(many, files, 'delete', { canWrite });
       return [
         { heading: `${many.length} files selected` },
         { label: `Quick Look ${many.length} items`, hint: 'Space', onSelect: () => quickLook(fileKey(f.id)) },
         { label: 'Get info', hint: `${modKey()}I`, onSelect: () => infoForFiles(many) },
-        mac.inApp && (allPinned
-          ? { label: `Remove ${many.length} offline copies`, onSelect: () => mac.unpinFiles(many, filespaceId) }
-          : { label: `Keep ${many.length} files offline on this Mac`, onSelect: () => mac.pinFiles(many, filespaceId) }),
+        mac.inApp && filesOfflineItem(many),
         canMove && { label: `Move ${many.length} files…`, onSelect: () => moveFilesUI(many) },
         { label: 'Clear selection', onSelect: () => sel.clear() },
         canDelete && '-',
@@ -1337,10 +1923,9 @@ export default function FilesClient({
       { label: 'Quick Look', hint: 'Space', onSelect: () => quickLook(fileKey(f.id)) },
       { label: 'Get info', hint: `${modKey()}I`, onSelect: () => infoForFiles([f.id]) },
       { label: 'Download', onSelect: () => downloadFile(f) },
+      downloadAs.offers(f) && { label: 'Download as…', onSelect: () => downloadAs.open(f) },
       // In the Mac app only: a copy on this Mac that opens without a connection.
-      mac.inApp && (mac.pinned.has(f.id)
-        ? { label: 'Remove offline copy', onSelect: () => mac.unpinFiles([f.id], filespaceId) }
-        : { label: 'Keep offline on this Mac', onSelect: () => mac.pinFiles([f.id], filespaceId) }),
+      mac.inApp && fileOfflineItem(f),
       // The flag is the role's (the page computed it); the route checks both
       // it and write access to this file again.
       flags.shares && can.share && { label: 'Share…', onSelect: () => setSharing(f) },
@@ -1348,20 +1933,30 @@ export default function FilesClient({
       can.edit && { label: 'Rename…', onSelect: () => renameFileUI(f) },
       can.edit && { label: 'Move…', onSelect: () => moveFilesUI([f.id]) },
       can.edit && coverChangeable(f) && { label: 'Change cover…', onSelect: () => setCovering(f) },
+      can.edit && redrawOffered(f, { decodes: probedNow() }) && { label: 'Regenerate thumbnail', onSelect: () => regenerateThumbnail(f) },
       { label: selNow.has(f.id) ? 'Deselect' : 'Select', hint: '⇧Space', onSelect: () => toggleSelect(f) },
       can.delete && '-',
       can.delete && { label: 'Delete…', danger: true, onSelect: () => removeFiles([f.id]) },
     ];
   };
 
+  // A folder's links: offered where its other changes are (`canWrite`), as a
+  // file's are where it may be changed, with the `shares` flag as this role
+  // sees it. The route decides again — the drive's editors and owners, or a
+  // folder grant, and the link kinds.
+  const folderShareItem = (path) => path && flags.shares && canWrite && { label: 'Share…', onSelect: () => setSharingFolder(path) };
+
   const folderMenu = (path) => [
     { heading: baseName(path) },
     { label: 'Open', hint: 'Return', onSelect: () => navigate(path) },
     itemFolders.some((f) => f.folder === path) && { label: 'Quick Look', hint: 'Space', onSelect: () => quickLook(folderKey(path)) },
     { label: 'Get info', onSelect: () => infoForFolder(path) },
-    mac.inApp && (mac.folderPinned(path, filespaceId)
-      ? { label: 'Remove offline copies', onSelect: () => mac.pinFolder(path, filespaceId, false) }
-      : { label: 'Keep folder offline on this Mac', onSelect: () => mac.pinFolder(path, filespaceId, true) }),
+    canWrite && { label: 'Tags and metadata…', onSelect: () => setTaggingFolder(path) },
+    isStarred(path)
+      ? { label: 'Remove from Starred', onSelect: () => setStar({ driveId: filespaceId || '', folder: path }, false) }
+      : { label: 'Add to Starred', onSelect: () => setStar({ driveId: filespaceId || '', folder: path }, true) },
+    mac.inApp && folderOfflineItem(path),
+    folderShareItem(path),
     canWrite && '-',
     canWrite && { label: 'New folder inside…', onSelect: () => newFolder(path) },
     canWrite && { label: 'Rename…', onSelect: () => renameFolderUI(path) },
@@ -1369,6 +1964,30 @@ export default function FilesClient({
     canWrite && '-',
     canWrite && { label: 'Delete folder…', danger: true, onSelect: () => deleteFolderUI(path) },
   ];
+
+  // The menu for a selection of more than one thing with a folder in it —
+  // from a right-click on any of it, or the phone bar's More: what may be
+  // done to all of it at once. What only makes sense for one — Open,
+  // Rename, New folder inside, Share, Tags and metadata — is on a folder's
+  // own menu. `key` is the item it was opened on, where Quick Look starts.
+  const itemsMenu = (paths, ids, key = folderKey(paths[0])) => {
+    const what = describeItems({ folders: paths.length, files: ids.length });
+    const n = paths.length;
+    const folderWords = n === 1 ? 'folder' : `${n} folders`;
+    return [
+      { heading: `${what} selected` },
+      { label: `Quick Look ${paths.length + ids.length} items`, hint: 'Space', onSelect: () => quickLook(key) },
+      { label: 'Get info', hint: `${modKey()}I`, onSelect: () => infoForItems(paths, ids) },
+      paths.every(isStarred)
+        ? { label: `Remove ${folderWords} from Starred`, onSelect: () => starFolders(paths, false) }
+        : { label: `Add ${folderWords} to Starred`, onSelect: () => starFolders(paths.filter((p) => !isStarred(p)), true) },
+      mac.inApp && itemsOfflineItem(paths, ids),
+      canWrite && { label: `Move ${what}…`, onSelect: () => moveItemsUI(paths, ids) },
+      { label: 'Clear selection', onSelect: () => sel.clear() },
+      canWrite && '-',
+      canWrite && { label: `Delete ${what}…`, danger: true, onSelect: () => deleteItemsUI(paths, ids) },
+    ];
+  };
 
   // The menu for empty space — anywhere on the page that is not a file, a
   // folder or a field. `at` is the folder it acts on: the open one, or the
@@ -1380,6 +1999,7 @@ export default function FilesClient({
     canWrite && { label: 'Upload folder…', onSelect: () => folderInputRef.current?.click() },
     canWrite && '-',
     { label: 'Get info', hint: at === folder ? `${modKey()}I` : undefined, onSelect: () => infoForFolder(at) },
+    folderShareItem(at),
     at === folder && at && { label: 'Enclosing folder', hint: `${modKey()}↑`, onSelect: goUp },
     ...LAYOUT_CHOICES.filter((l) => l.key !== layout).map((l) => ({ label: `View as ${l.label}`, onSelect: () => changeDisplay({ layout: l.key }) })),
     flags.metadata && { label: filtersOpen ? 'Hide filters' : 'Show filters', onSelect: () => toggleFilters() },
@@ -1412,6 +2032,258 @@ export default function FilesClient({
     startDriveOpen(() => router.push(`/files${qs ? `?${qs}` : ''}`));
   }, [router]);
   const canManageDrive = (d) => isAdmin || d?.role === 'owner';
+  // Where /files opens next time when there is no All files (app/files/page.js).
+  useEffect(() => {
+    if (!filespaceId) return;
+    document.cookie = `${LAST_DRIVE_COOKIE}=${encodeURIComponent(filespaceId)}; path=/; max-age=31536000; samesite=lax`;
+  }, [filespaceId]);
+
+  // ── Starred folders ───────────────────────────────────────────────────────
+  // Their shortcuts, in any drive, kept on the server (/api/stars) so the
+  // Mac app's window has the same ones. The page renders with them; a change
+  // shows at once and is put back if the server refuses it.
+  const isStarred = (path) => stars.some((s) => s.driveId === (filespaceId || '') && s.folder === path);
+  const setStar = useCallback(async (star, starred) => {
+    const same = (s) => s.driveId === star.driveId && s.folder === star.folder;
+    let before;
+    setStars((prev) => {
+      before = prev;
+      if (starred) return prev.some(same) ? prev : [...prev, star];
+      return prev.filter((s) => !same(s));
+    });
+    try {
+      const res = await fetch('/api/stars', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...star, starred }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not change Starred.');
+      setStars(data.stars);
+      return true;
+    } catch (e) {
+      if (before) setStars(before);
+      toast.error(e.message);
+      return false;
+    }
+  }, [toast]);
+  // Several folders here, one after another: each answer is the whole list,
+  // so answers to calls made at once could each leave out the others' stars.
+  // Stops at the first the server refuses (at the most one person keeps, say).
+  const starFolders = async (paths, starred) => {
+    for (const path of paths) {
+      if (!(await setStar({ driveId: filespaceId || '', folder: path }, starred))) return;
+    }
+  };
+  const openStar = useCallback((s) => {
+    if (s.driveId === (filespaceId || '')) { navigate(s.folder); return; }
+    setPendingDrive(s.driveId);
+    const params = new URLSearchParams();
+    if (s.driveId) params.set('filespace', s.driveId);
+    params.set('folder', s.folder);
+    startDriveOpen(() => router.push(`/files?${params}`));
+  }, [filespaceId, navigate, router]);
+  const unstar = useCallback((s) => setStar(s, false), [setStar]);
+
+  // ── Collections ───────────────────────────────────────────────────────────
+  // The files that meet rules on their kind, tags and metadata — a folder's
+  // count for the files inside it (lib/collections.js). Shared with everyone
+  // who can open the drive. The sidebar lists every one this person can see:
+  // the drive on screen's first, then each other drive's under its name, so
+  // none seems gone for being made elsewhere; and, to whoever may tidy them,
+  // the ones made in All files while there is none (`stranded`). Opening one
+  // lists its files from the whole drive, through the same listing (GET
+  // /api/files?collection=), so search, sort, the layouts and everything a
+  // file can do work as in a folder.
+  const [collections, showCollections] = useState(() => heldCollections.get(viewer) || initialCollections || []);
+  // Whether this mount's list is this render's own, fresh from the server:
+  // the first page of a document. Then there is nothing to ask again.
+  const [ownList] = useState(() => !heldCollections.get(viewer) && Array.isArray(initialCollections));
+  const setCollections = useCallback(
+    (next) => showCollections((was) => heldCollections.set(typeof next === 'function' ? next(was) : next, viewer)),
+    [viewer],
+  );
+  useEffect(() => {
+    if (!heldCollections.get(viewer) && ownList) heldCollections.set(collections, viewer);
+  // Once, as this document's first mount found it.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const [editingCollection, setEditingCollection] = useState(null); // { collection } | { driveId }
+  const [strandedOf, setStrandedOf] = useState(null);
+  const collectionGroups = useMemo(() => {
+    const here = filespaceId || '';
+    const named = new Map(drives.map((d) => [d.id, d.name]));
+    const others = new Map();
+    for (const c of collections) {
+      if (c.stranded || c.driveId === here) continue;
+      if (!others.has(c.driveId)) others.set(c.driveId, []);
+      others.get(c.driveId).push(c);
+    }
+    const stranded = collections.filter((c) => c.stranded);
+    return [
+      { key: 'here', title: null, collections: collections.filter((c) => !c.stranded && c.driveId === here) },
+      ...[...others.entries()]
+        .map(([id, list]) => ({ key: id || 'library', title: id ? named.get(id) || 'Another drive' : 'All files', collections: list }))
+        .sort((a, b) => a.title.localeCompare(b.title)),
+      ...(stranded.length ? [{ key: 'stranded', title: 'Not in a drive', stranded: true, collections: stranded }] : []),
+    ];
+  }, [collections, filespaceId, drives]);
+  const activeCollection = collectionId ? collections.find((c) => c.id === collectionId) || null : null;
+  // Making one takes the right to edit files here (the page says, as
+  // POST /api/collections decides); the server checks it again.
+  const canMakeCollections = canMakeCollectionsHere && flags.metadata !== false;
+  // Only the newest answer counts, and one that failed changes nothing: a
+  // list is kept whole, and a short one would read as deletions.
+  const reloadCollections = useCallback(async () => {
+    const mine = heldCollections.ask();
+    const r = await fetch('/api/collections?stranded=1', { cache: 'no-store' }).catch(() => null);
+    const data = r?.ok ? await r.json().catch(() => null) : null;
+    if (heldCollections.newest(mine) && Array.isArray(data?.collections)) setCollections(data.collections);
+  }, [setCollections]);
+  // Kept current: asked again when the page mounts (Back from a file brings
+  // the router's copy of an earlier render, whose list is never taken over
+  // the one held) — not the first page of a document, whose list is fresh —
+  // when another drive opens, and when the page comes back into view, after
+  // a change on another device or by someone else.
+  const skipAsking = useRef(ownList);
+  useEffect(() => {
+    if (skipAsking.current) { skipAsking.current = false; return; }
+    reloadCollections();
+  }, [filespaceId, reloadCollections]);
+  useEffect(() => {
+    let last = Date.now();
+    const back = () => {
+      if (document.visibilityState !== 'visible' || Date.now() - last < 30_000) return;
+      last = Date.now();
+      reloadCollections();
+    };
+    const restored = (e) => { if (e.persisted) { last = Date.now(); reloadCollections(); } };
+    document.addEventListener('visibilitychange', back);
+    window.addEventListener('focus', back);
+    window.addEventListener('pageshow', restored);
+    return () => {
+      document.removeEventListener('visibilitychange', back);
+      window.removeEventListener('focus', back);
+      window.removeEventListener('pageshow', restored);
+    };
+  }, [reloadCollections]);
+  const openCollection = useCallback((c) => {
+    if (c.driveId !== (filespaceId || '')) {
+      setPendingDrive(c.driveId);
+      const params = new URLSearchParams();
+      if (c.driveId) params.set('filespace', c.driveId);
+      params.set('collection', c.id);
+      startDriveOpen(() => router.push(`/files?${params}`));
+      return;
+    }
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('collection') === c.id) return;
+    params.delete('folder');
+    params.set('collection', c.id);
+    const cur = historyState();
+    window.history.pushState({ onyxDepth: cur.depth + 1, onyxFrom: folder }, '', `${window.location.pathname}?${params}`);
+  }, [filespaceId, folder, router]);
+  const saveCollection = useCallback(async (body) => {
+    const editing = editingCollection?.collection;
+    const r = await fetch(editing ? `/api/collections/${encodeURIComponent(editing.id)}` : '/api/collections', {
+      method: editing ? 'PATCH' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(editing ? body : { ...body, driveId: editingCollection?.driveId || '' }),
+    }).catch(() => null);
+    const data = r ? await r.json().catch(() => ({})) : {};
+    if (!r?.ok) return data.error || 'Could not save the collection.';
+    setEditingCollection(null);
+    // On the list at once, as saved; the whole list follows.
+    if (data.collection) setCollections((was) => [...was.filter((c) => c.id !== data.collection.id), data.collection]);
+    await reloadCollections();
+    if (editing) {
+      if (collectionId === editing.id) load();
+      toast.success(`Saved “${data.collection.name}”.`);
+    } else {
+      openCollection(data.collection);
+    }
+    return null;
+  }, [editingCollection, reloadCollections, setCollections, collectionId, load, openCollection, toast]);
+  const deleteCollectionUI = useCallback(async () => {
+    const c = editingCollection?.collection;
+    if (!c) return;
+    const ok = await confirm({
+      title: `Delete “${c.name}”?`,
+      body: 'The collection goes for everyone who can see it. Its files stay where they are.',
+      confirmLabel: 'Delete collection',
+    });
+    if (!ok) return;
+    const r = await fetch(`/api/collections/${encodeURIComponent(c.id)}`, { method: 'DELETE' }).catch(() => null);
+    if (!r?.ok) {
+      toast.error((await r?.json().catch(() => ({})))?.error || 'Could not delete the collection.');
+      // Refused for being changed or gone meanwhile: show how it stands now.
+      reloadCollections();
+      return;
+    }
+    setEditingCollection(null);
+    await reloadCollections();
+    if (collectionId === c.id) navigate('');
+    toast.success(`Deleted “${c.name}”.`);
+  }, [editingCollection, confirm, reloadCollections, collectionId, navigate, toast]);
+  // One made in All files while there is none: into the drive on screen —
+  // under a free name there when its own is taken — or deleted.
+  const moveStranded = useCallback(async (c) => {
+    const r = await fetch(`/api/collections/${encodeURIComponent(c.id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ driveId: filespaceId }),
+    }).catch(() => null);
+    const data = r ? await r.json().catch(() => ({})) : {};
+    if (!r?.ok) {
+      toast.error(data.error || 'Could not move the collection.');
+      // Moved or deleted meanwhile: show how it stands now.
+      setStrandedOf(null);
+      reloadCollections();
+      return;
+    }
+    setStrandedOf(null);
+    // In its drive at once, as moved; the whole list follows.
+    setCollections((was) => was.map((x) => (x.id === data.collection.id ? data.collection : x)));
+    await reloadCollections();
+    toast.success(`Moved “${c.name}” into ${activeDrive?.name || 'this drive'}${data.renamed ? `, as “${data.collection.name}”` : ''}.`);
+    openCollection(data.collection);
+  }, [filespaceId, activeDrive, reloadCollections, setCollections, openCollection, toast]);
+  const deleteStranded = useCallback(async (c) => {
+    const ok = await confirm({
+      title: `Delete “${c.name}”?`,
+      body: 'The collection goes for everyone. Its files stay where they are.',
+      confirmLabel: 'Delete collection',
+    });
+    if (!ok) return;
+    const r = await fetch(`/api/collections/${encodeURIComponent(c.id)}`, { method: 'DELETE' }).catch(() => null);
+    setStrandedOf(null);
+    if (!r?.ok) {
+      toast.error((await r?.json().catch(() => ({})))?.error || 'Could not delete the collection.');
+      reloadCollections();
+      return;
+    }
+    // Off the list at once; the whole list follows.
+    setCollections((was) => was.filter((x) => x.id !== c.id));
+    await reloadCollections();
+    toast.success(`Deleted “${c.name}”.`);
+  }, [confirm, reloadCollections, setCollections, toast]);
+
+  // A folder's own tags and metadata, which its files inherit in collections.
+  const [taggingFolder, setTaggingFolder] = useState(null);
+  const saveFolderMeta = useCallback(async ({ tags, metadata }) => {
+    const r = await fetch('/api/files/folders/meta', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folder: taggingFolder, filespaceId: filespaceId || undefined, tags, metadata }),
+    }).catch(() => null);
+    const data = r ? await r.json().catch(() => ({})) : {};
+    if (!r?.ok) return data.error || 'Could not save.';
+    setTaggingFolder(null);
+    loadFolders();
+    if (collectionId) load();
+    toast.success('Saved. Collections now count them for the files in it.');
+    return null;
+  }, [taggingFolder, filespaceId, loadFolders, collectionId, load, toast]);
 
   const infoForDrive = (d) => setInfo({
     type: 'drive', drive: d, usage: driveUsage[d.id] || null, canManage: canManageDrive(d), isAdmin,
@@ -1478,7 +2350,7 @@ export default function FilesClient({
   commands.current = (name, detail = {}) => {
     if (name === 'new-folder' && canWrite) newFolder();
     else if (name === 'upload' && canWrite) inputRef.current?.click();
-    else if (name === 'info') (selected.size ? infoForFiles([...selected]) : infoForFolder(folder));
+    else if (name === 'info') infoForSelection();
     else if (name === 'new-drive' && isAdmin) setNewDrive(true);
     // "Filter this view by …": the palette's search, as this listing's.
     else if (name === 'filter') applyQuery(detail.query);
@@ -1489,11 +2361,11 @@ export default function FilesClient({
     window.addEventListener('onyx:command', on);
     return () => window.removeEventListener('onyx:command', on);
   }, []);
-  // ⌘K's folder results, opened in place while All files is on screen (a
-  // drive's page leaves them to the palette, which loads All files).
+  // ⌘K's folder results, opened in place when they are in what is on
+  // screen — this drive, or All files; another drive's the palette opens.
   const paletteFolder = useRef(null);
   paletteFolder.current = (e) => {
-    if (filespaceId || typeof e.detail?.folder !== 'string') return;
+    if ((e.detail?.drive || '') !== (filespaceId || '') || typeof e.detail?.folder !== 'string') return;
     e.preventDefault();
     navigate(e.detail.folder);
   };
@@ -1525,9 +2397,11 @@ export default function FilesClient({
       const f = files.find((x) => x.id === card.dataset.fileId);
       if (!f) return null;
       // A right-click on something outside the selection selects it alone
-      // first, so the menu is about what is highlighted (Finder's rule).
+      // first, so the menu is about what is highlighted (Finder's rule) —
+      // from the keys it answers with: the selection state is this render's.
       const keys = sel.ensureSelected(fileKey(f.id));
-      const ids = new Set([...keys].map(parseKey).filter((k) => k?.type === 'file').map((k) => k.id));
+      const { files: ids, folders: paths } = splitKeys(keys);
+      if (paths.size) return { el: card, items: itemsMenu([...paths], [...ids], fileKey(f.id)) };
       return { el: card, items: fileMenu(f, ids) };
     }
     const disk = target?.closest?.('[data-drive]');
@@ -1535,11 +2409,47 @@ export default function FilesClient({
       const d = drives.find((x) => x.id === disk.dataset.drive);
       return { el: disk, items: d ? driveMenu(d) : libraryMenu() };
     }
+    const coll = target?.closest?.('[data-collection]');
+    if (coll) {
+      const c = collections.find((x) => x.id === coll.dataset.collection);
+      if (c?.stranded) {
+        return { el: coll, items: [{ heading: c.name }, { label: 'Move or delete…', onSelect: () => setStrandedOf(c) }] };
+      }
+      if (c) {
+        return {
+          el: coll,
+          items: [
+            { heading: c.name },
+            { label: 'Open', onSelect: () => openCollection(c) },
+            c.canEdit && { label: 'Edit…', onSelect: () => setEditingCollection({ collection: c }) },
+          ],
+        };
+      }
+    }
+    const star = target?.closest?.('[data-star-drive]');
+    if (star) {
+      const s = { driveId: star.dataset.starDrive || '', folder: star.dataset.starFolder };
+      return {
+        el: star,
+        items: [
+          { heading: baseName(s.folder) },
+          { label: 'Open', onSelect: () => openStar(s) },
+          { label: 'Remove from Starred', onSelect: () => setStar(s, false) },
+        ],
+      };
+    }
     const dir = target?.closest?.('[data-folder]');
     if (dir) {
       const path = dir.dataset.folder;
-      // A folder item in the pane is selectable; the tree and the crumbs are not.
-      if (path && dir.closest('.files-pane')) sel.ensureSelected(folderKey(path));
+      // A folder item in the pane is selectable, and one of several selected
+      // gets the selection's menu; the tree and the crumbs are not.
+      if (path && dir.closest('.files-pane')) {
+        const keys = sel.ensureSelected(folderKey(path));
+        if (keys.size > 1) {
+          const { files: ids, folders: paths } = splitKeys(keys);
+          return { el: dir, items: itemsMenu([...paths], [...ids], folderKey(path)) };
+        }
+      }
       return { el: dir, items: path ? folderMenu(path) : blankMenu('') };
     }
     return { el: target?.closest?.('.files-pane') || target, items: blankMenu() };
@@ -1570,10 +2480,7 @@ export default function FilesClient({
     if (onPage && !e.altKey && sel.bodyKey(e)) return;
     if (mod && !e.altKey && !e.shiftKey && (e.key === 'i' || e.key === 'I')) {
       e.preventDefault();
-      const focused = document.activeElement?.closest?.('[data-file-id]')?.dataset.fileId;
-      if (selected.size) infoForFiles([...selected]);
-      else if (focused) infoForFiles([focused]);
-      else infoForFolder(folder);
+      infoForSelection(document.activeElement?.closest?.('[data-file-id]')?.dataset.fileId);
       return;
     }
     // ⌘A: every file in the folder, as in Finder — then drag any one of them
@@ -1936,18 +2843,19 @@ export default function FilesClient({
   // Everything here is stable across renders unless what it describes
   // changes, so a memoized card or row re-renders only for its own file,
   // selection or tab stop — not for a click on its neighbour.
-  const labelFor = useCallback((f) => deriveAuto(f).format || f.kind, []);
+  const labelFor = kindLabel;
   const badgesFor = useCallback((f) => {
     const e = flags.usageRights ? expiryState(f, schema) : null;
     const expiry = e === 'expired' ? <span className="tag tag-danger">Expired</span>
       : e === 'soon' ? <span className="tag tag-warning">Expiring</span>
         : null;
     const review = flags.review ? reviewBadges(f) : null;
-    return expiry || review ? <>{expiry}{review}</> : null;
-  }, [flags.usageRights, flags.review, schema]);
+    const kept = marks?.file(f) ? <OfflineMark title={fileKeptWords(f) || undefined} /> : null;
+    return expiry || review || kept ? <>{expiry}{review}{kept}</> : null;
+  }, [flags.usageRights, flags.review, schema, marks, fileKeptWords]);
   const itemHandlers = useMemo(
-    () => ({ ...sel.handlers, dragStart: canWrite ? onDragFile : undefined }),
-    [sel.handlers, canWrite, onDragFile],
+    () => ({ ...sel.handlers, dragStart: canWrite ? onDragFile : undefined, dragFolder: canWrite ? onDragFolder : undefined }),
+    [sel.handlers, canWrite, onDragFile, onDragFolder],
   );
   const noFiles = files.length === 0;
   // A folder's file count from the tree: how many placeholder cards to show
@@ -1958,21 +2866,43 @@ export default function FilesClient({
   const emptyWords = useMemo(() => {
     const what = kinds.length === 1 ? KIND_WORDS[kinds[0]] : kinds.length ? 'files of those kinds' : null;
     const where = folder ? `“${baseName(folder)}”` : rootName;
+    if (noDrive) return isAdmin
+      ? 'Files are kept in drives, and there are none yet. Make one with + beside Drives.'
+      : 'Files are kept in drives, and you are not in one yet. Ask an admin to add you to a drive.';
     if (query) return `Nothing in ${where} matches “${query}”.`;
     if (what) return `No ${what} in ${where}${!flat ? ' itself. Turn on Flatten directories in Display to look in its folders too.' : '.'}`;
     return null;
-  }, [kinds, folder, rootName, query, flat]);
+  }, [kinds, folder, rootName, query, flat, noDrive, isAdmin]);
   const emptyState = useMemo(() => {
     if (loading && noFiles) return <SkeletonItems layout={layout} count={expected} />;
     if (showTiles && subfolders.length > 0 && noFiles) return null;
+    // Composed, not a sentence alone: a glyph for what is missing, a short
+    // title, the sentence, and — where there is one — the thing to do about
+    // it (globals.css .empty-state, whose parts arrive a beat apart). The
+    // Upload here is a plain button: the header's is the page's one primary.
+    const filtered = !noFiles;
+    const narrowed = filtered || !!query || kinds.length > 0;
+    const glyph = narrowed ? 'list-filter' : noDrive ? 'hard-drive' : 'folder-open';
+    const title = filtered ? 'No files match'
+      : query ? 'No matches'
+        : kinds.length ? `No ${kinds.length === 1 ? KIND_WORDS[kinds[0]] : 'files of those kinds'} here`
+          : noDrive ? 'No drive yet' : 'Nothing here yet';
+    const body = filtered ? 'No files match those filters.'
+      : emptyWords || (canWrite ? 'Drop files anywhere on this page to upload them, or choose them.' : 'Files added here will show up as they arrive.');
+    const action = !narrowed && !noDrive && canWrite ? (
+      <button type="button" className="btn empty-action" onClick={() => inputRef.current?.click()}>
+        <Icon name="upload" size={16} />Upload files
+      </button>
+    ) : null;
     return (
-      <div className="empty">
-        {noFiles
-          ? emptyWords || (canWrite ? 'Nothing here yet. Drop files anywhere on this page to upload.' : 'Nothing here yet.')
-          : 'No files match those filters.'}
+      <div className="empty empty-state">
+        <Icon name={glyph} size={28} className="empty-glyph" /* icons: list-filter hard-drive folder-open upload */ />
+        <p className="empty-title">{title}</p>
+        <p className="empty-body small">{body}</p>
+        {action}
       </div>
     );
-  }, [loading, noFiles, layout, expected, showTiles, subfolders.length, canWrite, emptyWords]);
+  }, [loading, noFiles, layout, expected, showTiles, subfolders.length, canWrite, emptyWords, query, kinds, noDrive]);
   // The view's fields as column definitions: the list's columns, and the
   // line under each name on a card or a tile.
   const gridProps = useMemo(() => ({
@@ -1992,13 +2922,23 @@ export default function FilesClient({
   const treeDrop = useRef(null);
   treeDrop.current = (target, e) => onTreeDrop(target, e);
   const onItemDrop = useCallback((target, e) => treeDrop.current(target, e), []);
+  // A move held over a folder opens it (DragPreview): the first folder it
+  // opens is a step in history and the next replace it, and a move let go of
+  // nowhere steps back to the folder it began in.
+  const springOpen = useCallback((path, { replace = false } = {}) => navigate(path, { replace }), [navigate]);
+  const springBack = useCallback(() => window.history.back(), []);
+  // Once a move has sprung a folder open, anywhere on the page that is not a
+  // folder of its own takes it into that folder, as a Finder window does —
+  // not in the Column layout, whose columns are other folders.
+  const paneDropTarget = canWrite && layout !== 'column';
 
   // The phone bar's More: the selection's own menu, as a right-click on it
-  // would open.
+  // would open — for more than one thing with a folder in it, itemsMenu.
   const openSelectionMenu = (anchor) => {
+    const paths = [...sel.selectedFolders];
     const firstFile = visible.find((f) => selected.has(f.id));
-    const firstFolder = [...sel.selectedFolders][0];
-    const items = firstFile ? fileMenu(firstFile) : firstFolder != null ? folderMenu(firstFolder) : null;
+    const items = paths.length && paths.length + selected.size > 1 ? itemsMenu(paths, [...selected])
+      : firstFile ? fileMenu(firstFile) : paths.length ? folderMenu(paths[0]) : null;
     if (items) openMenu({ anchor, returnFocus: anchor }, items);
   };
 
@@ -2017,7 +2957,18 @@ export default function FilesClient({
       });
       if (!ok) return;
     }
-    ids.forEach((id, i) => setTimeout(() => downloadFile({ id }), i * DOWNLOAD_GAP_MS));
+    // Started a few hundred milliseconds apart, which for a long selection is
+    // a while: the activity panel counts them off.
+    const task = ids.length > 1
+      ? startActivity({ title: `Starting ${ids.length.toLocaleString()} downloads`, done: 0, total: ids.length, detail: countOf(0, ids.length) })
+      : null;
+    let started = 0;
+    ids.forEach((id, i) => setTimeout(() => {
+      downloadFile({ id });
+      started++;
+      task?.update({ done: started, detail: countOf(started, ids.length) });
+      if (started === ids.length) task?.end();
+    }, i * DOWNLOAD_GAP_MS));
     if (sel.selectedFolders.size) toast.success(`Downloading ${ids.length} file${ids.length === 1 ? '' : 's'}. Folders are not downloaded: open one and select its files.`);
   };
 
@@ -2029,6 +2980,10 @@ export default function FilesClient({
 
   const canMoveSel = selected.size > 0 && canForSome(selected, files, 'edit', { canWrite });
   const canDeleteSel = selected.size > 0 && canForSome(selected, files, 'delete', { canWrite });
+  // With folders in it, the selection is moved and deleted as one, as its
+  // menu does (moveItemsUI, deleteItemsUI): a folder's changes are `canWrite`'s.
+  const selPaths = [...sel.selectedFolders];
+  const selWhat = describeItems({ folders: selPaths.length, files: selected.size });
   const canReset = view.builtin && (!!local[view.id] || (view.id === DEFAULT_VIEW_ID && !!legacy));
   const cards = layout === 'grid' || layout === 'tile';
   const fileCount = `${visible.length.toLocaleString()}${visible.length !== files.length ? ` of ${files.length.toLocaleString()}` : ''}${cursor ? '+' : ''}`;
@@ -2041,9 +2996,18 @@ export default function FilesClient({
         {selectingAll ? 'Selecting…' : 'Select all'}
       </MenuItem>
       <MenuItem icon="square" disabled={!anySelected} onClick={() => sel.clear()}>Deselect all</MenuItem>
-      {canMoveSel && <MenuItem icon="folder-open" onClick={moveSelectedUI}>Move {selected.size} file{selected.size === 1 ? '' : 's'}…</MenuItem>}
-      {canDeleteSel && <MenuItem icon="trash" danger onClick={trashSelected}>Delete {selected.size} file{selected.size === 1 ? '' : 's'}…</MenuItem>}
-      <MenuItem icon="info" hint={`${modKey()}I`} onClick={() => (selected.size ? infoForFiles([...selected]) : infoForFolder(folder))}>Get info</MenuItem>
+      {selPaths.length > 0 ? canWrite && (
+        <>
+          <MenuItem icon="folder-open" onClick={() => moveItemsUI(selPaths, [...selected])}>Move {selWhat}…</MenuItem>
+          <MenuItem icon="trash" danger onClick={() => deleteItemsUI(selPaths, [...selected])}>Delete {selWhat}…</MenuItem>
+        </>
+      ) : (
+        <>
+          {canMoveSel && <MenuItem icon="folder-open" onClick={moveSelectedUI}>Move {selected.size} file{selected.size === 1 ? '' : 's'}…</MenuItem>}
+          {canDeleteSel && <MenuItem icon="trash" danger onClick={trashSelected}>Delete {selected.size} file{selected.size === 1 ? '' : 's'}…</MenuItem>}
+        </>
+      )}
+      <MenuItem icon="info" hint={`${modKey()}I`} onClick={() => infoForSelection()}>Get info</MenuItem>
       {canWrite && (
         <>
           <MenuSeparator />
@@ -2074,6 +3038,8 @@ export default function FilesClient({
       ref={mainRef}
       className={`shell files-main${anySelected ? ' is-selecting' : ''}${sel.selectionMode ? ' is-selection-mode' : ''}${opening && viewersReady && viewers.FileOpening ? ' is-opening' : ''}`}
       style={{ paddingBottom: 'var(--files-pad-b, 64px)' }}
+      data-drop-target={paneDropTarget ? folder : undefined}
+      data-drop-pane={paneDropTarget ? '' : undefined}
       onDragOver={(e) => e.preventDefault()}
       onDragEnter={onDragEnter}
       onDragLeave={onDragLeave}
@@ -2104,22 +3070,48 @@ export default function FilesClient({
       )}
 
       <div className={`files-layout${sidebarOpen ? '' : ' is-collapsed'}`}>
-        <aside id="files-sidebar" className="files-sidebar" aria-label="Drives and folders">
+        {/* data-drop-lane: a dragged picture hangs beside the tree, not over its folders (DragPreview). */}
+        <aside id="files-sidebar" className="files-sidebar" aria-label="Drives and folders" data-drop-lane="">
           <DriveList
             drives={drives}
             usage={driveUsage}
             library={usage.library}
+            showLibrary={library}
             activeId={filespaceId}
             pendingId={drivePending ? pendingDrive : null}
             canCreate={isAdmin}
             onOpen={openDrive}
             onNew={() => setNewDrive(true)}
+            keptDrive={marks ? keptDrive : undefined}
+          />
+          <StarredFolders
+            stars={stars}
+            drives={drives}
+            driveId={filespaceId || ''}
+            folder={folder}
+            canWrite={canWrite}
+            onOpen={openStar}
+            onUnstar={unstar}
+            onDrop={onItemDrop}
+          />
+          <CollectionsList
+            groups={collectionGroups}
+            activeId={collectionId}
+            schema={schema}
+            canCreate={canMakeCollections}
+            onOpen={openCollection}
+            onStranded={setStrandedOf}
+            onNew={() => setEditingCollection({ driveId: filespaceId || '' })}
           />
           <div className="side-folders">
             <Section title={activeDrive ? `Folders in ${activeDrive.name}` : 'Folders'}>
               <div className="folder-list edge-scroll">
-                <FolderDrop target="" enabled={canWrite} onDrop={onTreeDrop}>
-                  <FolderLink active={!folder} onClick={() => navigate('')} path=""><span className="folder-name">{rootName}</span></FolderLink>
+                {/* The root is the drive: on a phone the strip's first chip
+                    wears its dot, and with the root open the chip is not
+                    shown — the drive chip and the title already say it
+                    (globals.css, .folder-root). */}
+                <FolderDrop target="" enabled={canWrite} onDrop={onTreeDrop} className={`folder-root${folder ? '' : ' is-here'}`} style={{ '--dot': driveColor(filespaceId) }}>
+                  <FolderLink active={!folder} onClick={() => navigate('')} path=""><span className="folder-name">{rootName}</span>{keptFolder('') && <OfflineMark size={12} />}</FolderLink>
                 </FolderDrop>
                 <FolderTree
                   folders={folders}
@@ -2129,19 +3121,27 @@ export default function FilesClient({
                   canWrite={canWrite}
                   onDrop={onItemDrop}
                   storageKey={`onyx.tree.open:${filespaceId || 'all'}`}
+                  keptFolder={marks ? keptFolder : undefined}
                 />
               </div>
             </Section>
           </div>
+          {canTrash && (
+            <a className="folder-link side-trash" href="/trash">
+              <Icon name="trash" size={14} />
+              <span className="folder-name">Trash</span>
+            </a>
+          )}
         </aside>
 
         <div className="files-content">
           <FilesHeader
-            folder={folder}
-            rootName={rootName}
+            folder={activeCollection ? '' : folder}
+            rootName={activeCollection ? activeCollection.name : rootName}
             color={driveColor(filespaceId)}
-            canWrite={canWrite}
+            canWrite={canWrite && !collectionId}
             onOpen={navigate}
+            onUp={goUp}
             onDrop={onTreeDrop}
             onUploadFiles={() => inputRef.current?.click()}
             onUploadFolder={() => folderInputRef.current?.click()}
@@ -2149,9 +3149,19 @@ export default function FilesClient({
             filespaceId={filespaceId}
             onOpenFile={openFile}
             onShowRecent={viewId === 'recent' ? undefined : () => applyView('recent')}
+            onShare={folderShareItem(folder) ? () => setSharingFolder(folder) : null}
             sidebarOpen={sidebarOpen}
             onToggleSidebar={toggleSidebar}
           />
+
+          {collectionId && (
+            <CollectionBar
+              collection={activeCollection}
+              schema={schema}
+              onEdit={activeCollection?.canEdit ? () => setEditingCollection({ collection: activeCollection }) : null}
+              onClose={() => navigate('')}
+            />
+          )}
 
           <FilesToolbar
             sort={sort}
@@ -2225,7 +3235,7 @@ export default function FilesClient({
             data-card-size={display.size}
             data-thumb={display.thumb}
           >
-            {layout === 'column' ? (
+            {layout === 'column' && !collectionId ? (
               <ColumnView
                 folder={folder}
                 rootName={rootName}
@@ -2254,6 +3264,8 @@ export default function FilesClient({
                 onMissingThumb={requestThumb}
                 fields={columns}
                 cardSize={display.size}
+                keptFolder={marks ? keptFolder : undefined}
+                keptFile={marks ? keptFile : undefined}
                 emptyText={emptyWords || (noFiles ? 'Nothing here' : 'No files match those filters.')}
               />
             ) : layout === 'list' ? (
@@ -2274,10 +3286,11 @@ export default function FilesClient({
                     summaries={summaries}
                     columns={cols}
                     selected={sel.selectedFolders}
-                    handlers={sel.handlers}
+                    handlers={itemHandlers}
                     canWrite={canWrite}
                     onDrop={onItemDrop}
                     navRef={sel.navRef}
+                    keptFolder={marks ? keptFolder : undefined}
                   />
                 ) : null}
               />
@@ -2291,12 +3304,14 @@ export default function FilesClient({
                     <FolderTiles
                       folders={itemFolders}
                       summaries={summaries}
+                      filespace={filespaceId || ''}
                       cardSize={display.size}
                       selected={sel.selectedFolders}
-                      handlers={sel.handlers}
+                      handlers={itemHandlers}
                       canWrite={canWrite}
                       onDrop={onItemDrop}
                       navRef={sel.navRef}
+                      keptFolder={marks ? keptFolder : undefined}
                     />
                   </div>
                 )}
@@ -2332,17 +3347,24 @@ export default function FilesClient({
         <div className="files-selbar" role="toolbar" aria-label="Selection">
           <span className="small">{anySelected} selected</span>
           <div className="spacer" />
-          {/* More is the menu a long-press would have opened: the one a
-              right-click on the selection opens. */}
+          {/* Download is here rather than in the toolbar on a phone (the
+              toolbar has scrolled away, and it needs a selection anyway);
+              More is the menu a long-press would have opened: the one a
+              right-click on the selection opens. Done clears, it commits
+              nothing, so it is not the page's lit button. */}
+          {selected.size > 0 && <button type="button" className="btn" onClick={downloadSelection}>Download</button>}
           <button type="button" className="btn" aria-haspopup="menu" onClick={(e) => openSelectionMenu(e.currentTarget)}>More</button>
-          {selected.size > 0 && canForSome(selected, files, 'delete', { canWrite }) && (
-            // Folders go through their own menu: with some selected, the
+          {selPaths.length > 0 && canWrite ? (
+            // With folders in it, all of it, as the menus' Delete is.
+            <button type="button" className="btn btn-danger" onClick={() => deleteItemsUI(selPaths, [...selected])}>Remove</button>
+          ) : selected.size > 0 && canForSome(selected, files, 'delete', { canWrite }) && (
+            // Folders this role may not remove stay: with some selected, the
             // count says how many files this removes.
             <button type="button" className="btn btn-danger" onClick={trashSelected}>
-              {sel.selectedFolders.size ? `Remove ${selected.size}` : 'Remove'}
+              {selPaths.length ? `Remove ${selected.size}` : 'Remove'}
             </button>
           )}
-          <button type="button" className="btn btn-primary" onClick={() => sel.clear()}>Done</button>
+          <button type="button" className="btn" onClick={() => sel.clear()}>Done</button>
         </div>
       )}
       <UploadPanel
@@ -2361,6 +3383,7 @@ export default function FilesClient({
         </div>
       )}
       <MarqueeRect store={marquee.store} />
+      <DragLayer folder={folder} onSpring={springOpen} onBack={springBack} onPrefetch={prefetch} />
       {viewersReady && viewers.QuickLook && (
         <viewers.QuickLook
           apiRef={quickLookApi}
@@ -2397,10 +3420,47 @@ export default function FilesClient({
       {promptElement}
       {pickerElement}
       {contextMenuElement}
+      {downloadAs.element}
+      <StrandedCollection
+        collection={strandedOf}
+        driveName={activeDrive?.name || ''}
+        canMove={canMakeCollections}
+        onClose={() => setStrandedOf(null)}
+        onMove={moveStranded}
+        onDelete={deleteStranded}
+      />
+      <CollectionEditor
+        open={!!editingCollection}
+        collection={editingCollection?.collection || null}
+        driveName={drives.find((d) => d.id === (editingCollection?.collection?.driveId ?? editingCollection?.driveId))?.name || ''}
+        schema={schema}
+        onClose={() => setEditingCollection(null)}
+        onSave={saveCollection}
+        onDelete={deleteCollectionUI}
+      />
+      <FolderMetaDialog
+        open={taggingFolder != null}
+        folder={taggingFolder}
+        meta={folders.find((f) => f.folder === taggingFolder) || null}
+        schema={schema}
+        onClose={() => setTaggingFolder(null)}
+        onSave={saveFolderMeta}
+      />
       {isAdmin && flags.metadata && addingField && (
         <NewFieldDialog open onClose={() => setAddingField(false)} onCreate={createField} />
       )}
-      <ShareDialog file={sharing} open={!!sharing} onClose={() => setSharing(null)} />
+      <ShareDialog
+        file={sharing}
+        open={!!sharing}
+        onClose={() => setSharing(null)}
+        canReview={reviewLinks && !!sharing && isReviewableKind(effectiveKind(sharing))}
+      />
+      <ShareDialog
+        folder={sharingFolder ? { path: sharingFolder, filespaceId } : null}
+        open={!!sharingFolder}
+        onClose={() => setSharingFolder(null)}
+        canCreate={folderLinks}
+      />
       {covering && (
         <CoverDialog
           file={covering}
@@ -2439,7 +3499,7 @@ export default function FilesClient({
           onClose={() => setNewDrive(false)}
           onCreated={(d) => {
             setNewDrive(false);
-            toast.success(`Made the drive “${d.name}”. Add its members from its menu.`);
+            toast.success(`Made the drive “${d.name}”, with you as its owner. Add its members from its menu.`);
             openDrive(d.id);
             router.refresh();
           }}
@@ -2483,7 +3543,7 @@ function SkeletonItems({ layout, count }) {
     );
   }
   return (
-    <div className="files-grid" aria-busy="true" aria-label="Loading">
+    <div className="files-grid is-skeleton" aria-busy="true" aria-label="Loading">
       {items.map((i) => (
         <div key={i} className="card filecard is-skeleton" aria-hidden>
           <div className="filecard-thumb" />
@@ -2542,7 +3602,7 @@ function readOpen(key) {
  */
 // Memoized: a click or an arrow in the pane re-renders the page, and the tree
 // of a big library is hundreds of rows that have not changed.
-const FolderTree = memo(function FolderTree({ folders, summaries, selected, onSelect, canWrite, onDrop, storageKey }) {
+const FolderTree = memo(function FolderTree({ folders, summaries, selected, onSelect, canWrite, onDrop, storageKey, keptFolder }) {
   const [open, setOpen] = useState(() => new Set());
   const loaded = useRef(null);
 
@@ -2631,6 +3691,7 @@ const FolderTree = memo(function FolderTree({ folders, summaries, selected, onSe
           onDragStart={canWrite ? (e) => startFolderDrag(e, f.folder) : undefined}
         >
           <span className="folder-name">{f.name}</span>
+          {keptFolder?.(f.folder) && <OfflineMark size={12} />}
           {f.count != null && <span className="muted folder-count">{summaries?.get(f.folder)?.total ?? f.count}</span>}
         </FolderLink>
       </FolderDrop>

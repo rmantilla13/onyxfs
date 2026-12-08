@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, useRef } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef } from 'react';
 import { effectiveKind, drawableKind, fmtSize, fmtDuration } from '@/lib/media';
 import { thumbSources } from '@/lib/renditions';
 import { probedNow, decodeProbe } from '@/lib/decode-probe';
@@ -10,6 +10,8 @@ import { preloaded } from '@/lib/original-preload';
 import { parseKey } from '@/lib/selection';
 import { modKey } from '@/lib/keys';
 import ProgressiveImage from '@/app/components/media/ProgressiveImage';
+import AudioPlayer from '@/app/components/media/AudioPlayer';
+import { DownloadButtons } from '@/app/components/download/DownloadAs';
 import useQuickLook from './useQuickLook';
 import useOpenPrefetch from '@/app/files/useOpenPrefetch';
 import '@/app/components/review/review.css';
@@ -18,6 +20,15 @@ import Icon from '@/app/components/ui/Icon';
 
 function mark(name, key) {
   try { performance.mark(`onyx:ql:${name}`, { detail: { key } }); } catch {}
+}
+
+/** The tile standing for `key` in the files view, if it is on screen. */
+function tileFor(key) {
+  if (typeof document === 'undefined') return null;
+  const p = parseKey(key);
+  if (!p) return null;
+  const attr = p.type === 'file' ? 'data-file-id' : 'data-folder';
+  return document.querySelector(`.files-pane [${attr}="${CSS.escape(String(p.id))}"]`);
 }
 
 /** The picture a tile is showing for `id`, if it is on screen and loaded: the cheapest first layer there is. */
@@ -29,9 +40,10 @@ function tilePicture(id) {
 
 const FOCUSABLE = 'button:not([disabled]), a[href], video[controls], audio[controls], [tabindex]:not([tabindex="-1"])';
 // A control that answers its own keys: Return and Space press a button or
-// follow a link; a player or a field takes the arrows too.
-const CONTROL = 'button, a[href], input, select, textarea, summary, [role="button"], video[controls], audio[controls]';
-const OWN_ARROWS = 'input, select, textarea, video[controls], audio[controls]';
+// follow a link; a player, a field or a slider (the audio player's waveform)
+// takes the arrows too.
+const CONTROL = 'button, a[href], input, select, textarea, summary, [role="button"], [role="slider"], video[controls], audio[controls]';
+const OWN_ARROWS = 'input, select, textarea, [role="slider"], video[controls], audio[controls]';
 
 /**
  * Make everything but `root` inert (and so out of the accessibility tree
@@ -106,6 +118,7 @@ export default function QuickLookHost({ apiRef, pending, find, onOpen, onInfo, o
 
 function QuickLook({ ql, find, onOpen, onInfo, onOriginalBlob }) {
   const root = useRef(null);
+  const panel = useRef(null);
   const titleId = useId();
   const key = ql.currentKey;
   const p = key ? parseKey(key) : null;
@@ -115,6 +128,8 @@ function QuickLook({ ql, find, onOpen, onInfo, onOriginalBlob }) {
   const live = useRef(null);
   live.current = { ql, key, file, folder, onOpen, onInfo };
   const hadOriginal = useRef({ id: null, yes: false });
+  // The video on screen, for a still of its frame (Download as…).
+  const qlVideo = useCallback(() => root.current?.querySelector('video.ql-video') || null, []);
 
   // Focus into the dialog on open; the page puts it back on close (onClose).
   // While it is open the page behind is inert: out of reach of Tab and of a
@@ -161,6 +176,26 @@ function QuickLook({ ql, find, onOpen, onInfo, onOriginalBlob }) {
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
+  }, [ql.isOpen]);
+
+  // Where it grows from (quicklook.css ql-grow): the tile that stands for
+  // the item, when it is on screen — its centre and size against the
+  // panel's, as custom properties the keyframe reads. Measured once per
+  // opening, before the first paint; a step to a neighbour keeps the panel
+  // where it is, and with no tile on screen it rises from the centre.
+  useLayoutEffect(() => {
+    const el = panel.current;
+    if (!ql.isOpen || !el) return;
+    const tile = tileFor(key);
+    if (!tile) return;
+    const to = el.getBoundingClientRect();
+    const from = tile.getBoundingClientRect();
+    if (!to.width || !to.height || !from.width || !from.height) return;
+    el.style.setProperty('--ql-dx', `${Math.round(from.left + from.width / 2 - (to.left + to.width / 2))}px`);
+    el.style.setProperty('--ql-dy', `${Math.round(from.top + from.height / 2 - (to.top + to.height / 2))}px`);
+    el.style.setProperty('--ql-s', String(Math.min(1, Math.max(0.08, Math.max(from.width / to.width, from.height / to.height)))));
+  // Once per opening: the key it opened on, not the ones stepped to.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ql.isOpen]);
 
   // Swipes.
@@ -214,7 +249,7 @@ function QuickLook({ ql, find, onOpen, onInfo, onOriginalBlob }) {
       tabIndex={-1}
     >
       <div className="ql-backdrop" onClick={() => ql.close()} aria-hidden />
-      <div className="ql-panel">
+      <div className="ql-panel" ref={panel}>
         <header className="ql-head">
           <div className="ql-title">
             <h2 id={titleId} className="truncate" title={name}>{name}</h2>
@@ -222,7 +257,8 @@ function QuickLook({ ql, find, onOpen, onInfo, onOriginalBlob }) {
           </div>
           <div className="spacer" />
           <button type="button" className="btn btn-sm" onClick={() => onOpen?.(key)} title="Open (Return)">Open</button>
-          {file && <a className="btn btn-sm" href={`/api/files/${file.id}/download`}>Download</a>}
+          {/* Download as… opens a <dialog>, whose keys are its own (see onKey). */}
+          {file && <DownloadButtons file={file} small frame={qlVideo} />}
           <button type="button" className="btn btn-ghost btn-sm btn-icon" onClick={() => ql.close()} aria-label="Close" title="Close (Space)">
             <Icon name="x" />
           </button>
@@ -304,6 +340,9 @@ function ImageItem({ file, layers, onSharp, onOriginalBlob }) {
  * A plain <video>, not the file page's player: its keys are Quick Look's.
  * It plays at once (Space or Return was the gesture); refused, it tries
  * muted. Stepping away or closing drops its source, so the download stops.
+ * A heavy video plays its streamable copy when the listing found one
+ * (lib/file-listing.js), as the file page's player does: a glance at a 4K
+ * master is otherwise range requests into gigabytes.
  */
 function VideoItem({ file }) {
   const ref = useRef(null);
@@ -342,7 +381,7 @@ function VideoItem({ file }) {
         key={file.id}
         ref={ref}
         className="ql-video"
-        src={file.url}
+        src={file.proxyUrl || file.url}
         poster={poster}
         controls
         playsInline
@@ -356,9 +395,9 @@ function VideoItem({ file }) {
 
 function AudioItem({ file }) {
   return (
-    <div className="ql-card">
+    <div className="ql-card ql-audio">
       <p className="ql-card-name">{file.name}</p>
-      <audio src={file.url} controls autoPlay style={{ width: 'min(480px, 100%)' }} />
+      <AudioPlayer key={file.id} file={file} autoPlay bars={140} />
     </div>
   );
 }

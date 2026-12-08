@@ -9,11 +9,12 @@ import Foundation
 /// nowhere else. Sessions do not survive the app, so there is no reconnect:
 /// when the app comes back it mounts the drive again, with a new ticket.
 ///
-/// Three URLSessions, all ephemeral (no cookies, no URL cache, no credential
-/// store): the bridge's, with 30 s timeouts; the `changes` long-poll's, whose
-/// timeout outlasts its wait and which keeps the poll off the connections
-/// reads use; and storage's, for presigned range reads, which never carries
-/// the session key.
+/// Four URLSessions, all ephemeral (no cookies, no URL cache, no credential
+/// store): the bridge's, with 30 s timeouts; the writes', with a longer one
+/// (`writeTimeout`) and connections of their own; the `changes` long-poll's,
+/// whose timeout outlasts its wait and which keeps the poll off the
+/// connections reads use; and storage's, for presigned range reads, which
+/// never carries the session key.
 public final class FSBridgeClient: Sendable {
     public let resource: FSMountResource
     /// What the ticket exchange answered: the starting generation, the
@@ -21,13 +22,29 @@ public final class FSBridgeClient: Sendable {
     public let session: FSSessionInfo
 
     public static let requestTimeout: TimeInterval = 30
+    /// A file sent, a folder made, a rename, a delete. The app answers these
+    /// once the server has made the change and the drive's mirror shows it:
+    /// its call to the server may wait 60 s for an answer, and the mirror up
+    /// to two passes after it. Given up on at 30 s, a change the server
+    /// went on to make came back to Finder as an I/O error, and the whole
+    /// copy stopped there — a folder made while the network dropped out for
+    /// a minute did on 3 November.
+    public static let writeTimeout: TimeInterval = 180
     public static let changesTimeout: TimeInterval = 40
     public static let defaultChangesWait = 25
 
     private let key: String
     private let bridge: URLSession
+    /// Writes', so a slow one never holds a connection a listing needs.
+    private let writes: URLSession
     private let longPoll: URLSession
     let storage: URLSession
+    /// What this disk moved, told to the app as it goes (`activity`). The
+    /// client counts what it fetches from storage; the engine counts what
+    /// apps read and write.
+    public let meter: TransferMeter
+    /// What the disk's streaming cache holds, asked as each report goes.
+    private let cacheTotal = CacheTotal()
 
     /// Exchanges the resource's ticket for a session (POST /fs/v1/session).
     /// A ticket works once and for two minutes; a spent or unknown one is
@@ -54,12 +71,36 @@ public final class FSBridgeClient: Sendable {
         self.key = key
         self.session = session
         bridge = sessions.bridge
+        writes = sessions.writes
         longPoll = sessions.longPoll
         storage = sessions.storage
+        // The meter reports through this client, and must not keep it.
+        let reporter = Reporter()
+        meter = TransferMeter { counts in try? await reporter.client?.activity(counts) }
+        reporter.client = self
+    }
+
+    private final class Reporter: @unchecked Sendable {
+        weak var client: FSBridgeClient?
+    }
+
+    private final class CacheTotal: @unchecked Sendable {
+        private let lock = NSLock()
+        private var source: (@Sendable () async -> Int64)?
+        func set(_ total: @escaping @Sendable () async -> Int64) { lock.withLock { source = total } }
+        var get: (@Sendable () async -> Int64)? { lock.withLock { source } }
+    }
+
+    /// Where the disk's streaming cache keeps its running total (ChunkStore):
+    /// every activity report carries it from then on, so the app shows the
+    /// cache's size without walking it. Set as the engine is made.
+    public func reportsCache(_ total: @escaping @Sendable () async -> Int64) {
+        cacheTotal.set(total)
     }
 
     deinit {
         bridge.finishTasksAndInvalidate()
+        writes.finishTasksAndInvalidate()
         longPoll.finishTasksAndInvalidate()
         storage.finishTasksAndInvalidate()
     }
@@ -138,6 +179,25 @@ public final class FSBridgeClient: Sendable {
         try await get("volume", [], as: FSVolumeInfo.self)
     }
 
+    /// GET /fs/v1/icon: the drive's disk icon, an .icns. Nil when the app has
+    /// none to give (404 — an app from before icons says the same), or sent
+    /// something that is not one.
+    public func volumeIcon() async throws -> Data? {
+        var request = self.request("GET", "icon", query: [])
+        request.setValue("image/icns", forHTTPHeaderField: "Accept")
+        let (body, response) = try await Self.send(request, on: bridge)
+        if response.statusCode == 404 { return nil }
+        try Self.check(response, body)
+        return Self.isIcns(body) ? body : nil
+    }
+
+    /// "icns", then the length of the whole.
+    static func isIcns(_ data: Data) -> Bool {
+        guard data.count > 8, data.prefix(4) == Data("icns".utf8) else { return false }
+        let length = data.dropFirst(4).prefix(4).reduce(0) { $0 << 8 | Int($1) }
+        return length == data.count
+    }
+
     // MARK: - Writes
 
     /// PUT /fs/v1/file: uploads the file at `fileURL` to `path`, streamed
@@ -145,16 +205,19 @@ public final class FSBridgeClient: Sendable {
     /// memory). The app keeps the bytes and answers at once with the entry,
     /// `pending` until its upload to storage finishes. A file already at
     /// `path` is replaced in place: same id, new bytes.
-    public func putFile(path: String, from fileURL: URL, mtime: Date? = nil) async throws -> FSEntry {
+    public func putFile(path: String, from fileURL: URL, mtime: Date? = nil, btime: Date? = nil) async throws -> FSEntry {
         var request = self.request("PUT", "file", query: [("path", path)])
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         if let mtime {
             request.setValue(Self.seconds(mtime.timeIntervalSince1970), forHTTPHeaderField: "X-Onyx-Mtime")
         }
+        if let btime {
+            request.setValue(Self.seconds(btime.timeIntervalSince1970), forHTTPHeaderField: "X-Onyx-Btime")
+        }
         let body: Data
         let response: HTTPURLResponse
         do {
-            let (data, answer) = try await bridge.upload(for: request, fromFile: fileURL)
+            let (data, answer) = try await writes.upload(for: request, fromFile: fileURL)
             guard let http = answer as? HTTPURLResponse else {
                 throw FSBridgeError.server("The Onyx app gave an answer that is not HTTP.")
             }
@@ -169,21 +232,21 @@ public final class FSBridgeClient: Sendable {
     /// POST /fs/v1/mkdir. A folder already there is fine; a file there is
     /// `.conflict`.
     public func mkdir(path: String) async throws -> FSEntry {
-        try await post("mkdir", PathRequest(path: path), as: EntryReply.self).entry
+        try await post("mkdir", PathRequest(path: path), as: EntryReply.self, on: writes).entry
     }
 
     /// POST /fs/v1/rename: files and folders, across folders too. With
     /// `replace`, a file at `to` goes to the web's trash first; without it,
     /// one there is `.conflict`.
     public func rename(from: String, to: String, replace: Bool = false) async throws -> FSEntry {
-        try await post("rename", RenameRequest(from: from, to: to, replace: replace), as: EntryReply.self).entry
+        try await post("rename", RenameRequest(from: from, to: to, replace: replace), as: EntryReply.self, on: writes).entry
     }
 
     /// DELETE /fs/v1/item: a file goes to the web's trash (the server's trash
     /// setting decides); a folder goes with its contents.
     public func delete(path: String) async throws {
         let request = self.request("DELETE", "item", query: [("path", path)])
-        let (body, response) = try await Self.send(request, on: bridge)
+        let (body, response) = try await Self.send(request, on: writes)
         try Self.check(response, body)
     }
 
@@ -200,8 +263,56 @@ public final class FSBridgeClient: Sendable {
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         request.httpShouldHandleCookies = false
         let (data, response) = try await storage.data(for: request)
+        // Every byte storage sent, a range asked for again included: what
+        // the network carried.
+        meter.add(.download, data.count)
         guard let http = response as? HTTPURLResponse else { return (0, data, nil) }
         return (http.statusCode, data, http.value(forHTTPHeaderField: "Content-Range"))
+    }
+
+    /// POST /fs/v1/activity: what this disk moved since the last report
+    /// (TransferMeter), for the app's Activity window, and what its
+    /// streaming cache holds now (`reportsCache`) — nothing moved, only
+    /// that, as the disk mounts. An app that does not know the route
+    /// answers 404, and the report is dropped; one that does not know
+    /// `cache` passes it over.
+    public func activity(_ counts: TransferMeter.Counts) async throws {
+        var request = self.request("POST", "activity", query: [])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let cache = await cacheTotal.get?()
+        request.httpBody = try JSONEncoder().encode(ActivityReport(read: counts.read, download: counts.download,
+                                                                   write: counts.write, cache: cache))
+        let (body, response) = try await Self.send(request, on: bridge)
+        try Self.check(response, body)
+    }
+
+    private struct ActivityReport: Encodable {
+        let read: Int64
+        let download: Int64
+        let write: Int64
+        let cache: Int64?
+    }
+
+    /// POST /fs/v1/unzip: Archive Utility could not unzip a zip from the
+    /// internet in `failure.folder`, and the app unzips it instead. An app
+    /// that does not know the route answers 404, and it is dropped.
+    public func unzipFailed(_ failure: UnzipFailure) async throws {
+        var request = self.request("POST", "unzip", query: [])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(UnzipReport(folder: failure.folder, zips: failure.zips,
+                                                                unpacked: failure.unpacked,
+                                                                unpackedCount: failure.unpackedCount,
+                                                                placeholders: failure.placeholders))
+        let (body, response) = try await Self.send(request, on: bridge)
+        try Self.check(response, body)
+    }
+
+    private struct UnzipReport: Encodable {
+        let folder: String
+        let zips: [String]
+        let unpacked: [String]
+        let unpackedCount: Int
+        let placeholders: [String]
     }
 
     // MARK: - Plumbing
@@ -212,11 +323,12 @@ public final class FSBridgeClient: Sendable {
         return try Self.decode(type, body)
     }
 
-    private func post<B: Encodable, T: Decodable>(_ endpoint: String, _ payload: B, as type: T.Type) async throws -> T {
+    private func post<B: Encodable, T: Decodable>(_ endpoint: String, _ payload: B, as type: T.Type,
+                                                  on session: URLSession) async throws -> T {
         var request = self.request("POST", endpoint, query: [])
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(payload)
-        let (body, response) = try await Self.send(request, on: bridge)
+        let (body, response) = try await Self.send(request, on: session)
         try Self.check(response, body)
         return try Self.decode(type, body)
     }
@@ -333,6 +445,7 @@ public final class FSBridgeClient: Sendable {
 /// The client's URLSessions, made from one configuration.
 struct Sessions {
     let bridge: URLSession
+    let writes: URLSession
     let longPoll: URLSession
     let storage: URLSession
 
@@ -351,6 +464,7 @@ struct Sessions {
             return URLSession(configuration: copy)
         }
         bridge = make(FSBridgeClient.requestTimeout, connections: 8)
+        writes = make(FSBridgeClient.writeTimeout, connections: 8)
         longPoll = make(FSBridgeClient.changesTimeout, connections: 2)
         // Up to four chunk fetches per open file, and several files open.
         storage = make(FSBridgeClient.requestTimeout, connections: 16)

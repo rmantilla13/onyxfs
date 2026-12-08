@@ -29,7 +29,8 @@ scoped to and its own expiry.
 
 - Next.js 14 (App Router) on Vercel
 - Postgres (Supabase) via postgres.js, addressed with tagged-template SQL
-- Auth.js v5 — Resend magic links, optional Okta SSO
+- Auth.js v5 — Resend magic links, optional Okta SSO, and a password for
+  the few accounts an admin gives one (App Review's; never an admin's)
 - S3, or anything S3-compatible (R2, Spaces, B2, Wasabi, MinIO)
 - Tauri 2 + React 19 for the desktop client
 
@@ -66,10 +67,6 @@ last Homebrew binary crashes at startup on macOS 27.
 `dev:local` refuses to start when the `DATABASE_URL` that `next dev` would see
 points anywhere but its own cluster, so a Supabase string left in `.env.local`
 never gets a local session run on top of it.
-
-npm 12 skips dependency install scripts that `allowScripts` in `package.json`
-does not approve. ffmpeg-static's is approved there: it downloads the binary
-that server-side video thumbnails need.
 
 ### Against a hosted database
 

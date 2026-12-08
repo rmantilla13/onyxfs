@@ -34,13 +34,18 @@ public protocol VolumeEngine: AnyObject, Sendable {
     func write(_ id: UInt64, at offset: Int64, data: Data) async throws -> Int
     func setSize(_ id: UInt64, to size: UInt64) async throws -> VolumeNode
     func setModified(_ id: UInt64, to date: Date) async throws -> VolumeNode
+    /// The file's birth time, as Finder sets it on a copy.
+    func setCreated(_ id: UInt64, to date: Date) async throws -> VolumeNode
     /// The last writer closed it (or asked for it to be synced): its bytes
     /// go to the app, which uploads them.
     func finishWriting(_ id: UInt64) async throws
     func rename(_ id: UInt64, from directory: UInt64, name: String,
                 to newDirectory: UInt64, newName: String, replacing: UInt64?) async throws -> VolumeNode
     func remove(_ id: UInt64, name: String, from directory: UInt64) async throws
-    func synchronize() async throws
+    /// What was written goes to the app now: a sync, or with `everything`
+    /// the volume going — empty files made here (Finder's placeholders,
+    /// which a sync in the middle of a copy leaves where they are) too.
+    func synchronize(everything: Bool) async throws
     /// The kernel no longer holds the item.
     func forget(_ id: UInt64) async
 
@@ -58,9 +63,10 @@ public protocol VolumeEngine: AnyObject, Sendable {
 
 public struct VolumeNode: Sendable, Equatable {
     public init(id: UInt64, parent: UInt64, name: String, isDirectory: Bool, size: UInt64,
-                modified: Date, created: Date, localOnly: Bool) {
+                modified: Date, created: Date, localOnly: Bool, readOnly: Bool = false) {
         self.id = id; self.parent = parent; self.name = name; self.isDirectory = isDirectory
         self.size = size; self.modified = modified; self.created = created; self.localOnly = localOnly
+        self.readOnly = readOnly
     }
 
     public var id: UInt64
@@ -72,6 +78,13 @@ public struct VolumeNode: Sendable, Equatable {
     public var created: Date
     /// Only on this Mac (.DS_Store and the like): never on the web.
     public var localOnly: Bool
+    /// Locked whatever the volume allows: shown without write permission.
+    public var readOnly: Bool
+
+    /// Hidden in Finder, as macOS's own files are on any disk. Most hide by
+    /// their dot; the Time Machine marker at the root
+    /// (com.apple.timemachine.donotpresent) and a folder's Icon\r have none.
+    public var hidden: Bool { localOnly }
 }
 
 public struct VolumeStatistics: Sendable, Equatable {

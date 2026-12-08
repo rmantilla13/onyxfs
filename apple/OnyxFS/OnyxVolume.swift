@@ -54,7 +54,7 @@ final class OnyxVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperations,
         let block: UInt64 = 4096
         let total = stats.totalBytes > stats.usedBytes ? stats.totalBytes : stats.usedBytes + (8 << 40)
         let free = total - stats.usedBytes
-        let result = FSStatFSResult(fileSystemTypeName: "onyxfs")
+        let result = FSStatFSResult(fileSystemTypeName: FileSystemKind.shortName)
         result.blockSize = Int(block)
         result.ioSize = 1 << 20
         result.totalBytes = total
@@ -90,13 +90,14 @@ final class OnyxVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperations,
 
     func unmount() async {
         // Whatever is still being written goes to the app first: an eject
-        // must not lose a copy that Finder already called done.
-        try? await engine.synchronize()
+        // must not lose a copy that Finder already called done — nor an
+        // empty file still waiting to go (DriveEngine.heldEmpty).
+        try? await engine.synchronize(everything: true)
         await engine.shutdown()
     }
 
     func synchronize(flags: FSSyncFlags) async throws {
-        try await Self.mapped { try await self.engine.synchronize() }
+        try await Self.mapped { try await self.engine.synchronize(everything: false) }
     }
 
     // MARK: - Names
@@ -170,10 +171,11 @@ final class OnyxVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperations,
         return result
     }
 
-    /// Size (truncating, extending) and the modification date are kept;
-    /// the rest — owner, mode, flags — is accepted and ignored, as on any
-    /// volume that does not store permissions (and Finder sets them on
-    /// every copy).
+    /// Size (truncating, extending) and the modification and birth dates
+    /// are kept — Finder sets both on a copy, and they go to the server as
+    /// the file's own; the rest — owner, mode, flags — is accepted and
+    /// ignored, as on any volume that does not store permissions (and
+    /// Finder sets them on every copy).
     func setAttributes(_ request: FSItem.SetAttributesRequest, on item: FSItem, context: FSContext) async throws -> FSSetAttributesResult {
         let id = Self.id(item)
         var node = try await Self.mapped { try await self.engine.node(id) }
@@ -185,6 +187,10 @@ final class OnyxVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperations,
             let date = Date(timeIntervalSince1970: Double(request.modifyTime.tv_sec) + Double(request.modifyTime.tv_nsec) / 1e9)
             if !engine.readOnly { node = try await Self.mapped { try await self.engine.setModified(id, to: date) } }
         }
+        if request.isValid(.birthTime) {
+            let date = Date(timeIntervalSince1970: Double(request.birthTime.tv_sec) + Double(request.birthTime.tv_nsec) / 1e9)
+            if !engine.readOnly { node = try await Self.mapped { try await self.engine.setCreated(id, to: date) } }
+        }
         request.consumedAttributes = [.size, .modifyTime, .mode, .uid, .gid, .flags, .accessTime, .changeTime, .birthTime, .backupTime, .addedTime]
         guard let result = FSSetAttributesResult(attributes: attributes(of: node), freeSpace: nil) else { throw Self.posix(EIO) }
         return result
@@ -192,7 +198,7 @@ final class OnyxVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperations,
 
     private func attributes(of node: VolumeNode) -> FSItem.Attributes {
         let a = FSItem.Attributes()
-        let writable = !engine.readOnly
+        let writable = !engine.readOnly && !node.readOnly
         a.type = node.isDirectory ? .directory : .file
         a.mode = node.isDirectory
             ? UInt32(S_IFDIR) | (writable ? 0o755 : 0o555)
@@ -209,7 +215,7 @@ final class OnyxVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperations,
         a.changeTime = modified
         a.accessTime = modified
         a.birthTime = Self.timespec(node.created)
-        a.flags = 0
+        a.flags = node.hidden ? UInt32(UF_HIDDEN) : 0
         return a
     }
 
@@ -225,7 +231,9 @@ final class OnyxVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperations,
             return (made, try await self.engine.node(dirID))
         }
         attributes.consumedAttributes = [.mode, .uid, .gid, .flags]
-        guard let result = FSCreateItemResult(newItem: items.item(for: node.id), newItemName: name,
+        // The name it was made under, which is the server's (DriveEngine.stored):
+        // "Selects " asked for is "Selects".
+        guard let result = FSCreateItemResult(newItem: items.item(for: node.id), newItemName: Self.name(node.name, asked: name),
                                               newItemAttributes: self.attributes(of: node),
                                               directoryAttributes: self.attributes(of: dir), freeSpace: nil)
         else { throw Self.posix(EIO) }
@@ -257,7 +265,8 @@ final class OnyxVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperations,
             return (moved, try await self.engine.node(from), try await self.engine.node(to))
         }
         let over = replaced.map { _ in self.gone() }
-        guard let result = FSRenameItemResult(newName: destinationName, renamedItemAttributes: attributes(of: node),
+        guard let result = FSRenameItemResult(newName: Self.name(node.name, asked: destinationName),
+                                              renamedItemAttributes: attributes(of: node),
                                               sourceDirectoryAttributes: attributes(of: source),
                                               destinationDirectoryAttributes: attributes(of: destination),
                                               overItemAttributes: over, freeSpace: nil)
@@ -396,6 +405,12 @@ final class OnyxVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperations,
         (item as? OnyxItem)?.id ?? 0
     }
 
+    /// The name as the engine keeps it, or the one asked for when that is it
+    /// (the same bytes back, however the kernel spelled them).
+    private static func name(_ kept: String, asked: FSFileName) -> FSFileName {
+        kept == string(asked) ? asked : FSFileName(string: kept)
+    }
+
     private static func string(_ name: FSFileName) -> String {
         name.string ?? String(decoding: name.data, as: UTF8.self)
     }
@@ -418,4 +433,14 @@ final class OnyxVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperations,
             throw fs_errorForPOSIXError(EINTR)
         }
     }
+}
+
+/// This file system's short name, as its Info.plist declares it (FSShortName):
+/// "onyxfs", or "onyxfsdev" in a dev build (scripts/build-mac.sh) — what
+/// statfs reports, and what the app knows its own disks by.
+enum FileSystemKind {
+    static let shortName: String = {
+        let attributes = Bundle.main.object(forInfoDictionaryKey: "EXAppExtensionAttributes") as? [String: Any]
+        return attributes?["FSShortName"] as? String ?? "onyxfs"
+    }()
 }

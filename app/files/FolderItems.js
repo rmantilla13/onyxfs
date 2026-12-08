@@ -5,7 +5,10 @@ import FolderDrop, { startFolderDrag } from './FolderDrop';
 import { folderKey } from '@/lib/selection';
 import { overlaps } from '@/lib/marquee';
 import FolderGlyph from '@/app/components/ui/FolderGlyph';
+import FolderMosaic from '@/app/components/ui/FolderMosaic';
+import OfflineMark from '@/app/components/ui/OfflineMark';
 import { describeFolder } from '@/lib/folder-ops';
+import { useFolderPreview } from './useFolderPreview';
 
 // Past this many subfolders the tree is the better way in; the items are not
 // virtualized.
@@ -96,11 +99,14 @@ function useFolderNav({ folders, navRef, columns }) {
   return { list, active, onFocus };
 }
 
-const FolderTile = memo(function FolderTile({ folder: f, detail, glyph, selected, tabbable, handlers, canWrite, onDrop }) {
+const FolderTile = memo(function FolderTile({ folder: f, filespace = '', previews = true, detail, glyph, selected, tabbable, handlers, canWrite, onDrop, kept = false }) {
   const key = folderKey(f.folder);
+  // What is in it, once the tile is on screen (useFolderPreview).
+  const { ref, tiles } = useFolderPreview(filespace, f.folder, { enabled: previews });
   return (
     <FolderDrop target={f.folder} enabled={canWrite} onDrop={onDrop} className="folder-tile-wrap">
       <div
+        ref={ref}
         role="option"
         aria-selected={selected}
         tabIndex={tabbable ? 0 : -1}
@@ -111,11 +117,14 @@ const FolderTile = memo(function FolderTile({ folder: f, detail, glyph, selected
         onDoubleClick={(e) => handlers.dblclick(e, key)}
         onKeyDown={(e) => handlers.keyDown(e, key)}
         draggable={canWrite}
-        onDragStart={canWrite ? (e) => startFolderDrag(e, f.folder) : undefined}
+        onDragStart={canWrite ? (e) => (handlers.dragFolder ? handlers.dragFolder(e, key) : startFolderDrag(e, f.folder)) : undefined}
       >
-        <FolderGlyph size={glyph} className="folder-tile-icon" />
+        <FolderMosaic tiles={previews ? tiles : null} glyph={glyph} className="folder-tile-icon" />
         <span className="folder-tile-text">
-          <span className="folder-tile-name truncate">{f.name}</span>
+          <span className="folder-tile-title">
+            <span className="folder-tile-name truncate">{f.name}</span>
+            {kept && <OfflineMark />}
+          </span>
           {detail && <span className="folder-tile-meta truncate">{detail}</span>}
         </span>
       </div>
@@ -129,10 +138,15 @@ const FolderTile = memo(function FolderTile({ folder: f, detail, glyph, selected
  * read as one kind of thing. They are items like the files: a click selects
  * (⌘ and ⇧ as for files), a double-click, Return, ⌘↓ or a tap opens, arrows
  * cross between them and the files. Each is a drop target for moves and
- * uploads, draggable onto another folder on its own, and carries data-folder
+ * uploads, draggable onto another folder — with the rest of the selection
+ * when it is part of one (`handlers.dragFolder`) — and carries data-folder
  * so the page's context menu finds it. `summaries` is folderSummaries().
+ *
+ * Each shows what is in it — its newest few pictures, as a mosaic
+ * (FolderMosaic) — once it is on screen; `filespace` is the drive the
+ * folders are in ('' for All files), `previews` false keeps the plain icon.
  */
-export const FolderTiles = memo(function FolderTiles({ folders, summaries, cardSize = 'm', selected, handlers, canWrite, onDrop, navRef }) {
+export const FolderTiles = memo(function FolderTiles({ folders, summaries, cardSize = 'm', selected, handlers, canWrite, onDrop, navRef, keptFolder, filespace = '', previews = true }) {
   const shown = folders.slice(0, MAX_TILES);
   const { list, active, onFocus } = useFolderNav({ folders: shown, navRef });
   return (
@@ -141,6 +155,8 @@ export const FolderTiles = memo(function FolderTiles({ folders, summaries, cardS
         <FolderTile
           key={f.folder}
           folder={f}
+          filespace={filespace}
+          previews={previews}
           detail={describeFolder(summaries?.get(f.folder))}
           glyph={GLYPH[cardSize] || GLYPH.m}
           selected={selected.has(f.folder)}
@@ -148,6 +164,7 @@ export const FolderTiles = memo(function FolderTiles({ folders, summaries, cardS
           handlers={handlers}
           canWrite={canWrite}
           onDrop={onDrop}
+          kept={!!keptFolder?.(f.folder)}
         />
       ))}
       {folders.length > shown.length && (
@@ -172,7 +189,7 @@ function folderCell(summary, c) {
   return '';
 }
 
-const FolderRow = memo(function FolderRow({ folder: f, summary, columns, selected, tabbable, handlers, canWrite, onDrop }) {
+const FolderRow = memo(function FolderRow({ folder: f, summary, columns, selected, tabbable, handlers, canWrite, onDrop, kept = false }) {
   const key = folderKey(f.folder);
   return (
     <FolderDrop target={f.folder} enabled={canWrite} onDrop={onDrop}>
@@ -187,10 +204,10 @@ const FolderRow = memo(function FolderRow({ folder: f, summary, columns, selecte
         onDoubleClick={(e) => handlers.dblclick(e, key)}
         onKeyDown={(e) => handlers.keyDown(e, key)}
         draggable={canWrite}
-        onDragStart={canWrite ? (e) => startFolderDrag(e, f.folder) : undefined}
+        onDragStart={canWrite ? (e) => (handlers.dragFolder ? handlers.dragFolder(e, key) : startFolderDrag(e, f.folder)) : undefined}
       >
         <span className="filelist-thumb filelist-folder-icon" aria-hidden><FolderGlyph size={24} /></span>
-        <span className="filelist-name"><span className="truncate">{f.name}</span></span>
+        <span className="filelist-name"><span className="truncate">{f.name}</span>{kept && <OfflineMark />}</span>
         {columns.map((c) => (
           <span key={c.key} className="filelist-cell muted truncate">{folderCell(summary, c)}</span>
         ))}
@@ -200,7 +217,7 @@ const FolderRow = memo(function FolderRow({ folder: f, summary, columns, selecte
   );
 });
 
-export const FolderRows = memo(function FolderRows({ folders, summaries, columns, selected, handlers, canWrite, onDrop, navRef }) {
+export const FolderRows = memo(function FolderRows({ folders, summaries, columns, selected, handlers, canWrite, onDrop, navRef, keptFolder }) {
   const shown = folders.slice(0, MAX_TILES);
   const { list, active, onFocus } = useFolderNav({ folders: shown, navRef, columns: 1 });
   return (
@@ -216,6 +233,7 @@ export const FolderRows = memo(function FolderRows({ folders, summaries, columns
           handlers={handlers}
           canWrite={canWrite}
           onDrop={onDrop}
+          kept={!!keptFolder?.(f.folder)}
         />
       ))}
       {folders.length > shown.length && (

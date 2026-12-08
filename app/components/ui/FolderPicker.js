@@ -17,7 +17,7 @@ const MAX_ROWS = 400;
  *
  * `folders` is the tree the sidebar already has ({ folder, depth }), so this
  * costs no request. `exclude` hides a folder and everything beneath it — a
- * folder cannot move into itself.
+ * folder cannot move into itself — or, as a list, each of several moving.
  */
 export function useFolderPicker() {
   const [state, setState] = useState(null);
@@ -27,18 +27,19 @@ export function useFolderPicker() {
   return { pick, pickerElement: element };
 }
 
-function FolderPickerDialog({ title = 'Move to…', folders = [], exclude = null, current = null, confirmLabel = 'Move here', onDone }) {
+function FolderPickerDialog({ title = 'Move to…', folders = [], exclude = null, current = null, confirmLabel = 'Move here', rootName = 'All files', onDone }) {
   const [query, setQuery] = useState('');
   const [chosen, setChosen] = useState(null);
 
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const all = [{ folder: '', name: 'All files', depth: 0 }, ...folders.map((f) => ({ ...f, depth: f.depth || f.folder.split('/').length }))];
+    const all = [{ folder: '', name: rootName, depth: 0 }, ...folders.map((f) => ({ ...f, depth: f.depth || f.folder.split('/').length }))];
+    const out = (Array.isArray(exclude) ? exclude : [exclude]).filter((x) => x != null && x !== '');
     return all.filter((f) => {
-      if (exclude != null && exclude !== '' && (f.folder === exclude || f.folder.startsWith(`${exclude}/`))) return false;
-      return !q || f.folder.toLowerCase().includes(q) || (f.folder === '' && 'all files'.includes(q));
+      if (out.some((x) => f.folder === x || f.folder.startsWith(`${x}/`))) return false;
+      return !q || f.folder.toLowerCase().includes(q) || (f.folder === '' && rootName.toLowerCase().includes(q));
     });
-  }, [folders, exclude, query]);
+  }, [folders, exclude, query, rootName]);
 
   const shown = rows.slice(0, MAX_ROWS);
   const can = chosen !== null && chosen !== current;
@@ -76,7 +77,7 @@ function FolderPickerDialog({ title = 'Move to…', folders = [], exclude = null
               style={{ paddingLeft: `calc(var(--s2) + ${query ? 0 : Math.max(0, f.depth - 1)} * var(--s3))` }}
               onClick={() => setChosen(f.folder)}
               onDoubleClick={() => f.folder !== current && onDone(f.folder)}
-              title={f.folder || 'All files'}
+              title={f.folder || rootName}
             >
               <span className="truncate">{query && f.folder ? f.folder : (f.name || f.folder.slice(f.folder.lastIndexOf('/') + 1))}</span>
               {f.folder === current && <span className="muted"> · current</span>}

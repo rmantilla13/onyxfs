@@ -64,6 +64,29 @@ struct FSBridgeClientTests {
         }
     }
 
+    @Test func theDrivesIconOrNone() async throws {
+        let stub = Stub()
+        let client = try await stub.connect()
+        #expect(try await client.volumeIcon() == nil, "an app with none, or from before icons: 404")
+
+        let body = Data("0123456789".utf8)
+        var icns = Data("icns".utf8)
+        withUnsafeBytes(of: UInt32(8 + body.count).bigEndian) { icns.append(contentsOf: $0) }
+        icns.append(body)
+        stub.icon = icns
+        #expect(try await client.volumeIcon() == icns)
+        #expect(stub.requests("/fs/v1/icon").last?.headers["Authorization"]?.hasPrefix("Bearer ") == true)
+
+        // Anything that is not one is none.
+        stub.icon = Data("<html>".utf8)
+        #expect(try await client.volumeIcon() == nil)
+        stub.icon = icns.dropLast()
+        #expect(try await client.volumeIcon() == nil, "cut short")
+
+        stub.forgetSessions()
+        await #expect(throws: FSBridgeError.disconnected) { try await client.volumeIcon() }
+    }
+
     // MARK: - Reading the tree
 
     @Test func listStatAndVolume() async throws {
@@ -250,6 +273,19 @@ struct FSBridgeClientTests {
         await #expect(throws: expected) { try await client.mkdir(path: "/New") }
         await #expect(throws: expected) { try await client.rename(from: "/a", to: "/b") }
         await #expect(throws: expected) { try await client.delete(path: "/a") }
+    }
+
+    /// A change waits as long as the app may take to make it on the server
+    /// and see it in the drive's mirror — the server's answer may take 60 s,
+    /// the mirror up to two passes after it — and on connections of its own,
+    /// which a slow one never takes from a listing. A listing still gives up
+    /// at 30 s.
+    @Test func writesWaitLongerThanTheAppCanTake() {
+        let sessions = Sessions(.ephemeral)
+        #expect(sessions.writes.configuration.timeoutIntervalForRequest == FSBridgeClient.writeTimeout)
+        #expect(sessions.bridge.configuration.timeoutIntervalForRequest == FSBridgeClient.requestTimeout)
+        #expect(FSBridgeClient.writeTimeout >= 3 * 60)
+        #expect(sessions.writes !== sessions.bridge)
     }
 
     @Test func aReadOnlyDriveRefusesWrites() async throws {

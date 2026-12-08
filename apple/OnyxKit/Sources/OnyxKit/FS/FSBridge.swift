@@ -19,6 +19,10 @@ public final class FSBridge: @unchecked Sendable {
     /// `changes` long-polls under way, by session, and in all.
     private var polls: [String: Int] = [:]
     private var pollCount = 0
+    /// Told what each disk moved, as its extension reports it.
+    private var activityHandler: (@Sendable (_ scope: String, _ moved: FSActivity) -> Void)?
+    /// Told of an unzip Archive Utility could not do on a disk.
+    private var unzipHandler: (@Sendable (_ scope: String, _ failure: FSUnzipFailure) -> Void)?
 
     /// The resource URL's scheme. Not `onyxfs:`, which is the app's own
     /// sign-in hand-off scheme (CFBundleURLSchemes): a URL of that scheme
@@ -64,6 +68,18 @@ public final class FSBridge: @unchecked Sendable {
 
     func writer(for scope: String) -> (any FSWriteTarget)? {
         lock.withLock { writers[scope] }
+    }
+
+    /// Hear what each disk moved (`POST /fs/v1/activity`): the drive's
+    /// scope, and the bytes its extension counted since its last report.
+    public func onActivity(_ handler: @escaping @Sendable (_ scope: String, _ moved: FSActivity) -> Void) {
+        lock.withLock { activityHandler = handler }
+    }
+
+    /// Hear of an unzip Archive Utility could not do on a disk (`POST
+    /// /fs/v1/unzip`): the drive's scope, and where in it.
+    public func onUnzipFailed(_ handler: @escaping @Sendable (_ scope: String, _ failure: FSUnzipFailure) -> Void) {
+        lock.withLock { unzipHandler = handler }
     }
 
     /// The drive is unmounted, or gone: its sessions and tickets end, and
@@ -162,10 +178,13 @@ public final class FSBridge: @unchecked Sendable {
         if route == "session", request.method == "POST" { return await exchange(request.body) }
 
         guard let session = sessions.session(for: request.headers["authorization"]) else { return Self.unauthorized }
-        guard let route, Self.readRoutes.contains(route) || Self.writeRoutes.contains(route) || route == "session" else {
+        guard let route, Self.readRoutes.contains(route) || Self.writeRoutes.contains(route)
+                || route == "session" || route == "activity" || route == "unzip" else {
             return FSResponder.error(404, "There is no such endpoint.")
         }
         if route == "session" { return Self.notAllowed("POST") }
+        if route == "activity" { return activity(request, session: session) }
+        if route == "unzip" { return unzipFailed(request, session: session) }
         if Self.writeRoutes.contains(route) { return await write(route, request, session: session) }
         guard request.method == "GET" || request.method == "HEAD" else { return Self.notAllowed("GET, HEAD") }
         guard let query = Self.query(request.target) else { return FSResponder.error(400, "The query is not valid.") }
@@ -179,6 +198,7 @@ public final class FSBridge: @unchecked Sendable {
         case "source": return await responder.source(id: query["id"])
         case "data": return await responder.data(id: query["id"], range: request.headers["range"])
         case "volume": return await responder.volume()
+        case "icon": return await responder.icon()
         default: // "changes"
             guard beginPoll(session) else {
                 var busy = FSResponder.error(503, "Too many waits for changes at once.")
@@ -192,7 +212,7 @@ public final class FSBridge: @unchecked Sendable {
         }
     }
 
-    static let readRoutes: Set<String> = ["list", "stat", "source", "data", "changes", "volume"]
+    static let readRoutes: Set<String> = ["list", "stat", "source", "data", "changes", "volume", "icon"]
     static let writeRoutes: Set<String> = ["file", "mkdir", "rename", "item"]
 
     /// The write side (ONYXFS.md, "Writes"): Finder's changes, made on the
@@ -220,6 +240,13 @@ public final class FSBridge: @unchecked Sendable {
         }
         guard let query = Self.query(request.target) else { return FSResponder.error(400, "The query is not valid.") }
         let body = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any] ?? [:]
+        // The Collections folder shows the drive's own files again: a write
+        // there would make real folders, or move or delete the real file. The
+        // extension refuses it already; this answers an older one, or anyone.
+        let touched = [query["path"], body["path"] as? String, body["from"] as? String, body["to"] as? String].compactMap { $0 }
+        if await responder.isLocked(any: touched) {
+            return FSResponder.error(403, "Collections are kept up to date by Onyx: their files can be opened and copied, not changed here.")
+        }
         do {
             switch route {
             case "file":
@@ -227,7 +254,8 @@ public final class FSBridge: @unchecked Sendable {
                     return FSResponder.error(400, "PUT /fs/v1/file needs ?path= and the file as its body.")
                 }
                 let modified = request.headers["x-onyx-mtime"].flatMap(Double.init).map { Date(timeIntervalSince1970: $0) }
-                try await writer.write(path: path, from: file, modified: modified)
+                let created = request.headers["x-onyx-btime"].flatMap(Double.init).map { Date(timeIntervalSince1970: $0) }
+                try await writer.write(path: path, from: file, modified: modified, created: created)
                 return await responder.stat(path: path)
             case "mkdir":
                 guard let path = body["path"] as? String else { return FSResponder.error(400, #"The body must be {"path": "…"}."#) }
@@ -257,6 +285,37 @@ public final class FSBridge: @unchecked Sendable {
         } catch {
             return FSResponder.error(500, error.localizedDescription)
         }
+    }
+
+    /// `POST /fs/v1/activity`: `{ "read": n, "download": n, "write": n }`,
+    /// the bytes the session's disk moved since its last report, for the
+    /// Activity window, and `"cache": n`, what its streaming cache holds now.
+    /// A read-only disk reports too: reading is most of it. Tells the
+    /// handler and nothing else; the answer carries nothing.
+    private func activity(_ request: DAVRequest, session: FSSessions.Session) -> DAVResponse {
+        guard request.method == "POST" else { return Self.notAllowed("POST") }
+        guard let moved = try? JSONDecoder().decode(FSActivity.self, from: request.body), moved.isPlausible else {
+            return FSResponder.error(400, #"The body must be {"read": n, "download": n, "write": n}, in bytes."#)
+        }
+        let handler = lock.withLock { activityHandler }
+        handler?(session.scope, moved)
+        return FSResponder.json(200, ["ok": true])
+    }
+
+    /// `POST /fs/v1/unzip`: `{ "folder", "zips", "unpacked",
+    /// "unpackedCount", "placeholders" }` — Archive Utility could not unzip a
+    /// zip from the internet in the session's own drive (FSUnzipFailure).
+    /// Tells the handler, which unzips it; the answer carries nothing. Only
+    /// a disk this account may write to asks: a view-only disk's would fail.
+    private func unzipFailed(_ request: DAVRequest, session: FSSessions.Session) -> DAVResponse {
+        guard request.method == "POST" else { return Self.notAllowed("POST") }
+        guard let failure = try? JSONDecoder().decode(FSUnzipFailure.self, from: request.body), failure.isPlausible else {
+            return FSResponder.error(400, "The body must name a folder in the drive, and the zips, names and placeholders in it.")
+        }
+        guard writer(for: session.scope) != nil else { return FSResponder.error(403, "This drive can only be viewed.") }
+        let handler = lock.withLock { unzipHandler }
+        handler?(session.scope, failure)
+        return FSResponder.json(200, ["ok": true])
     }
 
     /// `POST /fs/v1/session`: `{ "ticket": "…" }` for a session on the
@@ -357,8 +416,87 @@ public final class FSBridge: @unchecked Sendable {
 /// Paths are the drive's ("/Footage/Take 1.mov"). Throws DriveWriter.Failure.
 public protocol FSWriteTarget: Sendable {
     /// `file` is taken (moved away) by the writer when it succeeds.
-    func write(path: String, from file: URL, modified: Date?) async throws
+    /// `modified` and `created`: the dates the file had where it was
+    /// written (X-Onyx-Mtime, X-Onyx-Btime), kept on the server.
+    func write(path: String, from file: URL, modified: Date?, created: Date?) async throws
     func makeFolder(path: String) async throws
     func move(from: String, to: String, replace: Bool) async throws
     func remove(path: String) async throws
+}
+
+/// An unzip Archive Utility could not do on a disk (`POST /fs/v1/unzip`, from
+/// OnyxFSCore's UnzipFailure): it unpacked a zip into its scratch folder
+/// beside it and threw it all away, as it always does for a zip from the
+/// internet on a drive, where it may not mark that folder with the zip's
+/// quarantine. Paths are the drive's own; names are single names in it.
+public struct FSUnzipFailure: Decodable, Sendable, Equatable {
+    /// "/Footage": where the zip is.
+    public var folder: String
+    /// The zips there that came from the internet; the one is among them.
+    public var zips: [String]
+    /// The names at the top of what was unpacked — the zip's own — at most
+    /// `maxNames`, and how many there were in all.
+    public var unpacked: [String]
+    public var unpackedCount: Int
+    /// What Archive Utility made beside the zip for the result: still
+    /// empty, named as the result would be. Archive Utility removes it once
+    /// its error is closed, unless it is stopped first.
+    public var placeholders: [String]
+
+    public static let maxNames = 100
+
+    public init(folder: String, zips: [String], unpacked: [String], unpackedCount: Int, placeholders: [String] = []) {
+        self.folder = folder; self.zips = zips; self.unpacked = unpacked
+        self.unpackedCount = unpackedCount; self.placeholders = placeholders
+    }
+
+    /// An absolute path in the drive with no "." or ".." in it; single names
+    /// a file system takes; a zip at least; the counts in reason.
+    var isPlausible: Bool {
+        let segments = folder.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
+        let folderOK = folder == "/" || (folder.hasPrefix("/") && segments.allSatisfy { Self.isName(String($0)) })
+        let names = zips + unpacked + placeholders
+        return folderOK && !zips.isEmpty && zips.count <= Self.maxNames && unpacked.count <= Self.maxNames
+            && placeholders.count <= Self.maxNames && (unpacked.count...1_000_000).contains(unpackedCount)
+            && names.allSatisfy(Self.isName)
+    }
+
+    static func isName(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.contains("/") && !name.contains("\0") && name.utf8.count <= 255
+    }
+}
+
+/// What one disk moved since its last report (`POST /fs/v1/activity`), in
+/// bytes: read by apps, fetched from storage, written by apps. A field left
+/// out is 0.
+public struct FSActivity: Decodable, Sendable, Equatable {
+    public var read: Int64
+    public var download: Int64
+    public var write: Int64
+    /// What the disk's streaming cache holds now, in bytes: the cache's own
+    /// running total (ChunkStore), sent with each report and once as the
+    /// disk mounts. Settings shows it without the cache being walked. Nil
+    /// from an extension that does not say.
+    public var cache: Int64?
+
+    public init(read: Int64 = 0, download: Int64 = 0, write: Int64 = 0, cache: Int64? = nil) {
+        self.read = read; self.download = download; self.write = write; self.cache = cache
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        read = try c.decodeIfPresent(Int64.self, forKey: .read) ?? 0
+        download = try c.decodeIfPresent(Int64.self, forKey: .download) ?? 0
+        write = try c.decodeIfPresent(Int64.self, forKey: .write) ?? 0
+        cache = try c.decodeIfPresent(Int64.self, forKey: .cache)
+    }
+
+    private enum CodingKeys: String, CodingKey { case read, download, write, cache }
+
+    /// None below zero, and none past a tebibyte: a second's worth, from a
+    /// disk on this Mac. A cache past a pebibyte is not one either.
+    var isPlausible: Bool {
+        [read, download, write].allSatisfy { (0...(1 << 40)).contains($0) }
+            && (cache.map { (0...(1 << 50)).contains($0) } ?? true)
+    }
 }

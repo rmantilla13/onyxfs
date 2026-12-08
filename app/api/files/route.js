@@ -1,12 +1,16 @@
 import { NextResponse } from 'next/server';
-import { createFile, getFilespaceForUser, storageKeyInUse, claimUploadKey, issueUploadKey, previewKeysInUse } from '@/lib/db';
-import { requirePrincipal, uploadCheck, refusal } from '@/lib/authz';
+import { createFile, getFilespaceForUser, storageKeyInUse, claimUploadKey, issueUploadKey, previewKeysInUse, requestProxy, canonicalFolder } from '@/lib/db';
+import { nfc } from '@/lib/folder-ops';
+import { requirePrincipal, uploadCheck, can, refusal } from '@/lib/authz';
 import { listFilesPage, listFolderTree, storagePrefixFor } from '@/lib/file-listing';
+import { collectionFor, collectionListing } from '@/lib/collection-scope';
 import { presignFileUrls, getStorageConfig, storageMode, cfgForFilespace, s3HeadObject, s3DeleteObject } from '@/lib/storage';
 import { decodeCursor } from '@/lib/file-query';
 import { uploadFields } from '@/lib/media';
 import { parseFileRecord } from '@/lib/file-record';
 import { withoutTakenPreviews } from '@/lib/preview-gc';
+import { isFeatureEnabled } from '@/lib/features';
+import { asksAtUpload } from '@/lib/proxies';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -40,6 +44,13 @@ export async function GET(req) {
 
   // Filespace scope (Space is filespace-aware): restrict to this filespace's prefix.
   const storagePrefix = await storagePrefixFor(email, url.searchParams.get('filespace'), principal);
+  if (storagePrefix === null) return NextResponse.json({ error: 'No access to that drive.' }, { status: 403 });
+  // No drive named is All files — when there is one. A collection names its
+  // own drive (below).
+  if (storagePrefix === undefined && !url.searchParams.get('collection')) {
+    const lib = can(principal, 'library.use');
+    if (!lib.ok) return refusal(lib);
+  }
 
   const opts = {
     folder: folderParam === null ? undefined : folderParam,
@@ -58,6 +69,26 @@ export async function GET(req) {
     withTotal: url.searchParams.get('withTotal') === '1',
   };
 
+  // A collection (?collection=): its rules, across the whole drive it was
+  // made in — never a folder of it — narrowed further by the kind and search
+  // sent with it. One the caller cannot see is a 404, the same as none.
+  const collectionId = url.searchParams.get('collection');
+  if (collectionId) {
+    const c = await collectionFor(collectionId, principal, null, { stranded: true });
+    if (!c) return NextResponse.json({ error: 'No such collection.' }, { status: 404 });
+    // Made in All files while there is none: its rules ask of no place.
+    if (c.stranded) {
+      return NextResponse.json({ error: 'This collection is in no drive. Move it into a drive to open it.', code: 'drive_required' }, { status: 409 });
+    }
+    const scope = await collectionListing(c);
+    const page = await listFilesPage({
+      principal,
+      opts: { ...opts, folder: undefined, folderPrefix: '', collection: scope.collection },
+      storagePrefix: scope.storagePrefix,
+    });
+    return NextResponse.json(page);
+  }
+
   // AUTHORIZE → FILTER → PRESIGN, in lib/file-listing.js — shared with the
   // files page, which renders the first page on the server.
   const page = await listFilesPage({ principal, opts, storagePrefix });
@@ -71,8 +102,12 @@ export async function GET(req) {
 /**
  * POST /api/files — record an uploaded asset.
  * Body: { name, url, mime, size, kind?, folder, storage, storageKey, tags, notes?,
- *         visibility?, thumbnailKey?, posterKey?, thumbSizes?, media?, filmstripKey?, filmstrip?, filespace? }
+ *         visibility?, thumbnailKey?, posterKey?, thumbSizes?, media?, filmstripKey?, filmstrip?, filespace?,
+ *         fileCreatedAt?, fileModifiedAt? }
  * `media` is { width, height, duration } read by the browser while it made the thumbnail.
+ * `fileCreatedAt` and `fileModifiedAt` are the file's own dates in epoch ms —
+ * from the Mac's file system, File.lastModified, a capture date — and a value
+ * that could not be a real date is dropped rather than refused (fileDate).
  * Only these fields are read (lib/file-record.js); anything else in the body
  * is ignored, so who, when and what the bytes hash to stay the server's word.
  *
@@ -93,6 +128,14 @@ export async function POST(req) {
   const parsed = parseFileRecord(body);
   if (parsed.error) return NextResponse.json({ error: parsed.error }, { status: 400 });
   const { record } = parsed;
+  // Names composed (NFC), and the folder spelled as the one already there
+  // in the drive it lands in (canonicalFolder) — the spelling its presign
+  // gave the object's key.
+  if (record.name) record.name = nfc(record.name);
+  {
+    const fs = record.filespace ? await getFilespaceForUser(email, String(record.filespace), principal) : null;
+    record.folder = await canonicalFolder(record.folder, fs ? { tag: fs.prefix, prefix: fs.prefix } : {});
+  }
 
   // Recording a file makes its creator able to open it, so where it points is
   // checked like an upload: a role that may add files, not into our own
@@ -146,7 +189,7 @@ export async function POST(req) {
       }
     }
 
-    const { filespace, media, filmstrip, ...fields } = record;
+    const { filespace, media, filmstrip, waveform, placeholder, ...fields } = record;
     const previews = await ownPreviews(uploadFields(record));
     const file = await createFile({
       ...fields,
@@ -155,6 +198,18 @@ export async function POST(req) {
       contentHash: s3 ? facts?.etag || null : null,
       createdBy: email,
     });
+    // A heavy video gets a proxy asked for now, so a Mac can start on it
+    // before anyone opens the file. One some browser will not play (its
+    // codec, as the uploader's probe read it) is offered to the Macs by the
+    // queue instead, after what people asked for (lib/proxies.js
+    // asksAtUpload). Best effort and after the row exists: the upload
+    // succeeded, and a queue that could not be written is not a reason to
+    // tell someone their file did not save. The flag is this person's own,
+    // and the queue and claim read it again for themselves.
+    if (isFeatureEnabled(principal.flags, 'proxies') && asksAtUpload(file)) {
+      await requestProxy(file.id, { requestedBy: email })
+        .catch((e) => console.warn('[files] could not queue a proxy:', e.message));
+    }
     // Presign so the just-uploaded file previews immediately on a private bucket.
     const [signed] = await presignFileUrls([file]);
     return NextResponse.json({ file: signed || file });

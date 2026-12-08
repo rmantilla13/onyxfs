@@ -9,7 +9,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildFileQuery, buildFolderCountQuery, artifactClauses, nextCursor, sortSpec, encodeCursor, decodeCursor, SORT_KEYS, FILE_COLUMNS,
+  buildFileQuery, buildFolderCountQuery, buildTrashQuery, artifactClauses, nextCursor, sortSpec, encodeCursor, decodeCursor, SORT_KEYS, FILE_COLUMNS,
 } from '../lib/file-query.js';
 import { drivePatterns } from '../lib/drive-access.js';
 
@@ -53,6 +53,16 @@ describe('parameter binding', () => {
     }
     assert.ok(!/ORDER BY/.test(countText), 'count should not order');
     assert.ok(!/LIMIT/.test(countText), 'count should not limit');
+  });
+
+  test('the total weighs the rows it counts, and no others', () => {
+    // What a drive holds for this caller, as the iPhone's Home shows it:
+    // summed over exactly the rows the count counts — the listing's own
+    // filters and access — never over the drive's prefix alone.
+    const { countText, text } = buildFileQuery({ opts: { folder: 'A' }, principal: viewer });
+    assert.match(countText, /COALESCE\(sum\(f\.size\), 0\)::bigint AS bytes/);
+    const where = (sql) => sql.slice(sql.indexOf('WHERE'), sql.search(/ORDER BY|$/));
+    assert.equal(where(countText).trim(), where(text).trim(), 'the sum is filtered as the listing is');
   });
 });
 
@@ -285,7 +295,7 @@ describe('pagination', () => {
   test('every sort key orders on a known column with id as the tiebreaker', () => {
     for (const key of SORT_KEYS) {
       const { text } = buildFileQuery({ opts: { sort: key }, principal: admin });
-      assert.match(text, /ORDER BY (f\.(created_at|name|updated_at)|coalesce\(f\.(size|mime), [^)]+\)) (ASC|DESC), f\.id (ASC|DESC)/, key);
+      assert.match(text, /ORDER BY (f\.(created_at|name|updated_at)|coalesce\(f\.(size|mime|file_modified_at|file_created_at), [^)]+\)) (ASC|DESC), f\.id (ASC|DESC)/, key);
     }
     // Object prototype names are not sorts.
     assert.equal(sortSpec('constructor').column, 'created_at');
@@ -310,8 +320,38 @@ describe('pagination', () => {
 
   test('non-null columns are ordered bare, so their indexes still apply', () => {
     assert.ok(buildFileQuery({ opts: { sort: 'name_desc' }, principal: admin }).text.includes('ORDER BY f.name DESC, f.id DESC'));
-    assert.ok(buildFileQuery({ opts: { sort: 'modified' }, principal: admin }).text.includes('ORDER BY f.updated_at DESC, f.id DESC'));
-    assert.ok(buildFileQuery({ opts: { sort: 'modified_old' }, principal: admin }).text.includes('ORDER BY f.updated_at ASC, f.id ASC'));
+    assert.ok(buildFileQuery({ opts: { sort: 'new' }, principal: admin }).text.includes('ORDER BY f.created_at DESC, f.id DESC'), 'Added is the row’s');
+    // Activity too: when anything about the file last changed here, which
+    // the Recent view and the Activity popover want whatever the file's own
+    // Modified says.
+    assert.ok(buildFileQuery({ opts: { sort: 'activity' }, principal: admin }).text.includes('ORDER BY f.updated_at DESC, f.id DESC'));
+    assert.ok(buildFileQuery({ opts: { sort: 'activity_old' }, principal: admin }).text.includes('ORDER BY f.updated_at ASC, f.id ASC'));
+  });
+
+  test('Modified and Created order on the file’s own date, else the row’s, and page on the same', () => {
+    // As the list shows them: a photo from September 5th uploaded on the
+    // 26th sorts as the 5th.
+    const modified = buildFileQuery({ opts: { sort: 'modified', cursor: { value: 5, id: 'x' } }, principal: admin });
+    assert.ok(modified.text.includes('ORDER BY coalesce(f.file_modified_at, f.updated_at) DESC, f.id DESC'));
+    assert.ok(modified.text.includes('(coalesce(f.file_modified_at, f.updated_at), f.id) < ($'));
+    assert.ok(buildFileQuery({ opts: { sort: 'modified_old' }, principal: admin }).text.includes('ORDER BY coalesce(f.file_modified_at, f.updated_at) ASC, f.id ASC'));
+    assert.ok(buildFileQuery({ opts: { sort: 'created' }, principal: admin }).text.includes('ORDER BY coalesce(f.file_created_at, f.created_at) DESC, f.id DESC'));
+    assert.ok(buildFileQuery({ opts: { sort: 'created_old' }, principal: admin }).text.includes('ORDER BY coalesce(f.file_created_at, f.created_at) ASC, f.id ASC'));
+    // The cursor carries the value the row sorted by.
+    assert.deepEqual(nextCursor([{ id: 'a', updated_at: '9', file_modified_at: '5' }], sortSpec('modified'), 1), { value: '5', id: 'a' });
+    assert.deepEqual(nextCursor([{ id: 'b', updated_at: '9', file_modified_at: null }], sortSpec('modified'), 1), { value: '9', id: 'b' });
+    assert.deepEqual(nextCursor([{ id: 'c', created_at: '7', file_created_at: '3' }], sortSpec('created'), 1), { value: '3', id: 'c' });
+    // The columns the rows need to say it are listed.
+    assert.ok(FILE_COLUMNS.includes('file_created_at') && FILE_COLUMNS.includes('file_modified_at'));
+  });
+
+  test('the indexes behind Modified and Created are on the expressions the listing orders by', async () => {
+    const { readFileSync } = await import('node:fs');
+    const db = readFileSync(new URL('../lib/db.js', import.meta.url), 'utf8');
+    for (const [sort, expr] of [['modified', 'coalesce(file_modified_at, updated_at)'], ['created', 'coalesce(file_created_at, created_at)']]) {
+      assert.ok(buildFileQuery({ opts: { sort }, principal: admin }).text.includes(`ORDER BY ${expr.replace(/(file_\w+|updated_at|created_at)/g, 'f.$1')}`), sort);
+      assert.ok(db.includes(`ON files (folder, (${expr}), id) WHERE deleted_at IS NULL`), `an index leads with the folder, then ${expr}`);
+    }
   });
 
   test('limit is clamped to a sane range', () => {
@@ -443,4 +483,56 @@ test('the listing selects the preview and sibling columns', () => {
   assert.ok(cols.includes('thumb_sizes'));
   const { text } = buildFileQuery({ opts: {}, principal: { isAdmin: true } });
   assert.ok(text.includes('f.poster_key') && text.includes('f.thumb_sizes'));
+});
+
+describe('the trash query', () => {
+  // A person's Trash (GET /api/files/trash) and what their restore may act
+  // on: trashed rows they could see were they live, and in a drive could
+  // change. A mistake here hands someone another drive's deleted files.
+  const drives = [{ id: 'brand', prefix: 'brand' }, { id: 'acme', prefix: 'clients/acme' }];
+  const member = {
+    ...viewer,
+    drivePatterns: { all: drivePatterns(drives), mine: drivePatterns(drives), write: drivePatterns(drives.slice(0, 1)) },
+  };
+
+  test('only trashed rows, newest deletion first, with who deleted them', () => {
+    const { text } = buildTrashQuery({ principal: member });
+    assert.match(text, /f\.deleted_at IS NOT NULL/);
+    assert.ok(!/f\.deleted_at IS NULL/.test(text));
+    assert.match(text, /ORDER BY f\.deleted_at DESC, f\.id DESC\nLIMIT \$\d+$/);
+    assert.match(text, /, f\.deleted_by\nFROM files f/);
+  });
+
+  test('the listing’s access rule and the drive write rule both apply', () => {
+    const { text, params } = buildTrashQuery({ principal: member });
+    // accessClauses: owner, org-visible, a grant; then the drive boundary.
+    assert.match(text, /lower\(coalesce\(f\.created_by, ''\)\) = \$\d+/);
+    assert.match(text, /f\.visibility = 'org'/);
+    // driveWriteClauses: inside a drive, only one they may change.
+    assert.ok(params.some((p) => Array.isArray(p) && p.length === 1 && p[0] === 'brand/%'), 'the drives they edit, alone');
+    assert.match(text, /a\.access IN \('editor', 'owner'\)/);
+  });
+
+  test('an admin has every trashed row', () => {
+    const { text } = buildTrashQuery({ principal: admin });
+    assert.ok(!/lower\(coalesce\(f\.created_by/.test(text), 'no owner rule');
+    assert.ok(!/LIKE ANY/.test(text), 'no drive rule');
+  });
+
+  test('ids narrow it, and the keyset carries on past the last row read', () => {
+    const { text, params } = buildTrashQuery({ principal: member, ids: ['a', 'b'], before: { deletedAt: 1700000000000, id: 'z' } });
+    assert.match(text, /f\.id = ANY\(\$\d+::text\[\]\)/);
+    assert.match(text, /\(f\.deleted_at, f\.id\) < \(\$\d+::bigint, \$\d+::text\)/);
+    assert.ok(params.some((p) => Array.isArray(p) && p.join() === 'a,b'));
+    assert.ok(params.includes(1700000000000) && params.includes('z'));
+  });
+
+  test('every placeholder has a parameter, and the limit stays sane', () => {
+    const { text, params, limit } = buildTrashQuery({ principal: member, ids: ['a'], before: { deletedAt: 5, id: 'x' }, limit: 10_000 });
+    const used = new Set(placeholders(text));
+    assert.equal(used.size, params.length);
+    for (const n of used) assert.ok(n >= 1 && n <= params.length);
+    assert.equal(limit, 500);
+    assert.equal(buildTrashQuery({ principal: member, limit: -3 }).limit, 50);
+  });
 });
