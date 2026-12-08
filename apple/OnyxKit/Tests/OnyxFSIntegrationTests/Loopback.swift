@@ -76,6 +76,8 @@ final class Loopback: URLProtocol, @unchecked Sendable {
         switch host.bridge.admit(method: method, target: target, authorization: headers["authorization"]) {
         case .refuse:
             return FSBridge.unauthorized
+        case let .reject(status, message, errno):
+            return FSBridge.rejection(status: status, message: message, errno: errno)
         case let .accept(maxBody):
             guard body.count <= maxBody else { return DAVResponse(status: 413) }
             return await host.bridge.respond(to: DAVRequest(method: method, target: target, headers: headers, body: body))

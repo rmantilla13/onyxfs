@@ -228,4 +228,8 @@ struct RenameRequest: Codable {
 
 struct ErrorReply: Codable {
     var error: String
+    /// The errno the file system should report, when the status alone
+    /// cannot say it (ENOTEMPTY, ENOTDIR, EISDIR, ENOSPC). Absent from older
+    /// apps, and from refusals the status does say.
+    var errno: Int32? = nil
 }

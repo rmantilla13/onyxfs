@@ -106,6 +106,7 @@ public final class ClientBridge: EngineBridge {
         case let .forbidden(message): return .forbidden(message)
         case let .conflict(message): return .exists(message)
         case let .server(message): return .other(message)
+        case let .refused(code, message): return .posix(code, message)
         default: return .posix(Int32(error.posixCode.rawValue), String(describing: error))
         }
     }

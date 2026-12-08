@@ -144,6 +144,62 @@ extension FSBridgeTests {
         #expect(try await post(rig, "mkdir", ["path": "/Selects"]).status == 403)
     }
 
+    /// Every path a write names is held to the rules a read path is, so a
+    /// path that does not parse is not a way past the Collections lock, and
+    /// macOS's own files never reach the server.
+    @Test func aPathTheWriteCouldNeverTakeIsRefusedBeforeTheWriter() async throws {
+        let (rig, writer) = try await writeRig()
+        defer { rig.remove() }
+        for path in ["Collections/x.mov", "//Collections/x.mov", "/a//b.txt", "/a/../b.txt", "/.DS_Store",
+                     "/Footage/._a.mov", "/" + String(repeating: "n", count: 256), "/"] {
+            #expect(try await put(rig, path, Data([1])).0.status == 400, "\(path)")
+        }
+        #expect(try await post(rig, "mkdir", ["path": "/a/../Selects"]).status == 400)
+        #expect(try await post(rig, "rename", ["from": "/Readme.md", "to": "Collections/Readme.md"]).status == 400)
+        #expect(try await post(rig, "rename", ["from": "/Readme.md", "to": "/.DS_Store"]).status == 400)
+        #expect(await writer.calls.isEmpty)
+    }
+
+    /// An upload that could never be taken is refused from its headers: its
+    /// bytes are never written to this Mac's disk first.
+    @Test func anUploadThatCannotBeTakenIsRefusedBeforeItsBody() async throws {
+        let (rig, _) = try await writeRig()
+        defer { rig.remove() }
+        let auth = "Bearer \(rig.key)"
+        let target = Self.target("file", ["path": "/big.mov"])
+        #expect(rig.bridge.admit(method: "PUT", target: target, authorization: auth, contentLength: 5 << 30, freeBytes: { 4 << 30 })
+                == .reject(status: 507, message: "This Mac has no room left for the copy.", errno: ENOSPC))
+        #expect(rig.bridge.admit(method: "PUT", target: target, authorization: auth, contentLength: 1 << 20, freeBytes: { 4 << 30 })
+                == .acceptFile(maxBytes: FSBridge.maxFileBody))
+        if case .reject(400, _, _) = rig.bridge.admit(method: "PUT", target: Self.target("file", ["path": "Collections/x"]),
+                                                      authorization: auth) {} else { Issue.record("a bad path was admitted") }
+        // Known to be view-only (the extension asks for its figures): refused.
+        await rig.source.setInfo(FSVolumeInfo(name: "Client Deliverables", readOnly: true, cacheLimitBytes: 0))
+        _ = await rig.bridge.respond(to: DAVRequest(method: "GET", target: Self.target("volume"), headers: ["authorization": auth]))
+        if case .reject(403, _, _) = rig.bridge.admit(method: "PUT", target: target, authorization: auth) {} else {
+            Issue.record("a view-only drive took an upload's body")
+        }
+    }
+
+    /// Archive Utility's failures on a view-only drive are not unzipped into it.
+    @Test func aViewOnlyDriveWithAWriterTakesNoUnzip() async throws {
+        let (rig, _) = try await writeRig()
+        defer { rig.remove() }
+        await rig.source.setInfo(FSVolumeInfo(name: "Client Deliverables", readOnly: true, cacheLimitBytes: 0))
+        #expect(try await post(rig, "unzip", Self.unzipReport).status == 403)
+    }
+
+    /// What the status cannot say goes with it as an errno.
+    @Test func aFolderNotEmptyIsSaidAsSuch() async throws {
+        let (rig, writer) = try await writeRig()
+        defer { rig.remove() }
+        await writer.refuseNext(.posix(ENOTEMPTY, nil))
+        let r = await rig.bridge.respond(to: DAVRequest(method: "DELETE", target: Self.target("item", ["path": "/Campaigns"]),
+                                                        headers: ["authorization": "Bearer \(rig.key)"]))
+        #expect(r.status == 409)
+        #expect(try json(r)["errno"] as? Int == Int(ENOTEMPTY))
+    }
+
     @Test func theServersRefusalComesBackWithItsWords() async throws {
         let (rig, writer) = try await writeRig()
         defer { rig.remove() }

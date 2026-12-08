@@ -193,6 +193,25 @@ private func writer(_ tree: FakeTree, _ routes: FakeRoutes, _ server: FakeServer
         #expect(!calls.contains { $0.hasPrefix("record /Scratch/Sample/") })
     }
 
+    /// The same, when only the folder's case changes: the mirror still finds
+    /// it under its old spelling, which must not be where they land.
+    @Test func filesStillUploadingFollowAFolderRenamedOnlyByCase() async throws {
+        let tree = FakeTree(), routes = FakeRoutes(), server = FakeServer()
+        await server.setFailure("presign", URLError(.notConnectedToInternet), times: 1)
+        let gate = Gate()
+        let (drive, queue) = try writer(tree, routes, server, gate: gate)
+        for path in ["/Cuts/footage", "/Cuts/Footage"] { await tree.set(path, .folder) }
+        await tree.show("Cuts/Footage", as: "Cuts/footage") // case-insensitive, as MirrorIndex is
+        try await drive.putFile(path: "/Cuts/footage/Day 2/a.txt", from: try source(Data([1])))
+        try await drive.rename(from: "/Cuts/footage", to: "/Cuts/Footage", replace: false)
+        #expect(await routes.calls == ["mvdir Cuts/footage -> Cuts/Footage"])
+        await gate.open()
+        await settle(queue)
+        let calls = await server.calls
+        #expect(calls.contains("record /Cuts/Footage/Day 2/a.txt"), "\(calls)")
+        #expect(!calls.contains { $0.hasPrefix("record /Cuts/footage/") })
+    }
+
     @Test func renamesAndMovesAreTheServersOwn() async throws {
         let tree = FakeTree(), routes = FakeRoutes(), server = FakeServer()
         await tree.set("/a.mov", .file(id: "f1"))
@@ -209,6 +228,18 @@ private func writer(_ tree: FakeTree, _ routes: FakeRoutes, _ server: FakeServer
             "mvdir Old -> New",
         ])
         #expect(await tree.refreshes == 4)
+    }
+
+    /// The mirror matches names case-insensitively: the "item at the new
+    /// name" is the one being renamed, not something in its way.
+    @Test func renamingOnlyTheCaseIsARenameNotACollision() async throws {
+        let tree = FakeTree(), routes = FakeRoutes(), server = FakeServer()
+        for path in ["/report.pdf", "/Report.pdf"] { await tree.set(path, .file(id: "f1")) }
+        for path in ["/Cuts/footage", "/Cuts/Footage"] { await tree.set(path, .folder) }
+        let (drive, _) = try writer(tree, routes, server)
+        try await drive.rename(from: "/report.pdf", to: "/Report.pdf", replace: false)
+        try await drive.rename(from: "/Cuts/footage", to: "/Cuts/Footage", replace: false)
+        #expect(await routes.calls == ["update f1 name=Report.pdf folder=-", "mvdir Cuts/footage -> Cuts/Footage"])
     }
 
     @Test func moveOverAnExistingFileOnlyWhenAskedTo() async throws {

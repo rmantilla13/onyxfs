@@ -217,9 +217,13 @@ public struct FSResponder: Sendable {
     }
 
     /// `GET /fs/v1/volume`: the disk's figures, now.
-    func volume() async -> DAVResponse {
+    /// `noting` hears the figures it answers with (FSBridge keeps the
+    /// read-only flag), so asking costs one look, not two.
+    func volume(noting: ((FSVolumeInfo) -> Void)? = nil) async -> DAVResponse {
         let (_, view) = await log.current()
-        return Self.json(200, volumeJSON(await source.volumeInfo(), view))
+        let info = await source.volumeInfo()
+        noting?(info)
+        return Self.json(200, volumeJSON(info, view))
     }
 
     /// `GET /fs/v1/icon`: the drive's disk icon, an .icns, which the extension
@@ -329,8 +333,8 @@ public struct FSResponder: Sendable {
         return r
     }()
 
-    static func error(_ status: Int, _ message: String) -> DAVResponse {
-        json(status, ErrorJSON(error: message))
+    static func error(_ status: Int, _ message: String, errno: Int32? = nil) -> DAVResponse {
+        json(status, ErrorJSON(error: message, errno: errno))
     }
 
     static func json<T: Encodable>(_ status: Int, _ value: T) -> DAVResponse {
@@ -438,6 +442,7 @@ public struct FSResponder: Sendable {
 
     struct ErrorJSON: Encodable {
         let error: String
+        var errno: Int32? = nil
     }
 }
 

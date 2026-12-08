@@ -274,9 +274,13 @@ final class DAVServer: @unchecked Sendable {
             if FSBridge.handles(target) {
                 // onyxfs: a session key, not the token — or, to get one, a
                 // ticket in a body no bigger than a ticket needs.
-                switch fs.admit(method: String(parts[0]), target: target, authorization: headers["authorization"]) {
+                let declared = headers["content-length"].flatMap { Int64($0) }
+                switch fs.admit(method: String(parts[0]), target: target, authorization: headers["authorization"],
+                                contentLength: declared) {
                 case .refuse:
                     fail(FSBridge.unauthorized); return .failed
+                case let .reject(status, message, errno):
+                    fail(FSBridge.rejection(status: status, message: message, errno: errno)); return .failed
                 case let .accept(maxBody):
                     bodyLimit = maxBody
                 case let .acceptFile(maxBytes):

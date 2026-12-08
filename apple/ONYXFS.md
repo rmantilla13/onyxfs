@@ -105,14 +105,18 @@ carries only a **one-time ticket**, never a lasting secret:
   (32 random bytes) that lives only in the two processes' memory.
 - Every other request carries `Authorization: Bearer <session>`. A session is
   bound to its scope. Sessions end when the app quits (in memory only) or the
-  drive is unmounted.
+  drive is unmounted — by Onyx or ejected in Finder alike
+  (`DriveService.setUpDisks`).
 - This closes the hole the NFS mount had (any local account could mount
   rclone's unauthenticated NFS port).
 
 ## Bridge protocol v1 (app side, on the DAVServer listener)
 
 All JSON (UTF-8), `Content-Type: application/json`. Errors:
-`{ "error": "<sentence>" }` with 400/401/404/409/500/503. Paths are absolute
+`{ "error": "<sentence>" }` with 400/401/404/409/500/503 (and 507, below), plus
+`"errno": n` when the status cannot say what Finder should report — ENOTEMPTY,
+ENOTDIR, EISDIR, ENOSPC, ENAMETOOLONG, and only those; the extension maps any
+other refusal by its status. Paths are absolute
 within the drive, `/`-separated, NFC-normalized, no trailing slash except the
 root `/`, never containing `..` or empty segments. Names are matched
 case-insensitively (case-preserving), as the mirror and Finder do: a folder
@@ -180,8 +184,11 @@ logic is testable with `swift test`.
 - `FSBridgeClient` — the protocol above over URLSession (ephemeral config,
   HTTP/1.1 keep-alive to 127.0.0.1, 30 s timeouts; writes 180 s, on
   connections of their own, "Copying thousands" below; `changes` 40 s). Parses
-  the resource URL. Typed errors: `.disconnected` (401 / connection refused —
-  the app is gone or restarted), `.notFound`, `.server(String)`.
+  the resource URL. Typed errors: `.disconnected` (401 / connection refused /
+  dropped — the app is gone or restarted; the change watch stops only once
+  `/volume` has also gone unanswered three times a second apart, so a
+  long-poll lost to sleep or a busy listener does not end it for the rest of
+  the mount), `.notFound`, `.server(String)`.
 - `NodeTable` (actor) — stable `UInt64` item ids per path (root = 2, then
   monotonically from 16), the latest Entry per path, directory listings cached
   until `changes` invalidates them (or 30 s TTL as a backstop), a background
@@ -394,7 +401,16 @@ that is not there is a 404, ENOENT.
 
 ### Bridge protocol v1 — write endpoints (app side)
 All require the session bearer; all 403 with `{error}` when the volume is
-read-only or the server refuses.
+read-only or the server refuses. Every path (`path`, `from`, `to`) is held to
+the read paths' rules before anything is tried — absolute, no empty, `.` or
+`..` segment, no NUL, no name over 255 bytes, none of macOS's own names — or
+400: a path that does not parse is no way past the Collections lock.
+
+A `PUT` is refused from its headers, before a byte of the body is written to
+this Mac, when it could never be taken: a drive the app last saw view-only
+(it notes the flag at the session exchange and on each `/volume` and write),
+a bad path (400), or a Content-Length past the spool disk's free space less
+1 GiB (507, `errno` ENOSPC). Everything is checked again once the body is in.
 
 8. `PUT /fs/v1/file?path=/a/b.mov` — body: the whole file's bytes, streamed
    (Content-Length known). Headers: `X-Onyx-Mtime: <unix seconds>` (optional).
