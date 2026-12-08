@@ -101,9 +101,21 @@ private actor FakeBridge: EngineBridge {
     func isHoldingMkdir() -> Bool { heldMkdir != nil }
     func releaseMkdir() { heldMkdir?.resume(); heldMkdir = nil }
 
+    /// How long the app takes to answer a mkdir (the server's make, then
+    /// its mirror's pass), and the next ones it refuses.
+    var mkdirTakes: UInt64 = 0
+    private var refuseMkdirs = 0
+    func setMkdirTakes(milliseconds: UInt64) { mkdirTakes = milliseconds * 1_000_000 }
+    func refuseNextMkdirs(_ count: Int) { refuseMkdirs = count }
+
     func mkdir(_ path: String) async throws -> BridgeEntry {
         if holdMkdir { holdMkdir = false; await withCheckedContinuation { heldMkdir = $0 } }
+        if mkdirTakes > 0 { try await Task.sleep(nanoseconds: mkdirTakes) }
         calls.append("mkdir \(path)")
+        if refuseMkdirs > 0 {
+            refuseMkdirs -= 1
+            throw BridgeFailure.other("The server could not be reached.")
+        }
         folders.insert(path)
         return BridgeEntry(name: (path as NSString).lastPathComponent, isDirectory: true)
     }
@@ -1522,5 +1534,198 @@ private actor Heard {
     func add(_ more: Set<UInt64>, _ everything: Bool) {
         ids.formUnion(more)
         all = all || everything
+    }
+}
+
+/// A folder made in Finder is there at once, and made on the server in the
+/// background: Finder waited 0.6–1 s a folder for the server and the app's
+/// mirror before (measured on a drive, 2026-12-07).
+@Suite struct FolderMadeAtOnceTests {
+    /// Until `condition` holds, for up to two seconds.
+    private func eventually(_ condition: () async -> Bool) async throws -> Bool {
+        for _ in 0..<2000 {
+            if await condition() { return true }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        return false
+    }
+
+    private func made(_ bridge: FakeBridge) async -> [String] {
+        await bridge.calls.filter { !$0.hasPrefix("list") }
+    }
+
+    @Test func finderIsAnsweredBeforeTheServer() async throws {
+        let bridge = FakeBridge()
+        let engine = try await makeEngine(bridge)
+        _ = try await engine.children(of: DriveEngine.rootID)
+        await bridge.setMkdirTakes(milliseconds: 700)
+        let clock = ContinuousClock()
+        let began = clock.now
+        let folder = try await engine.create("untitled folder", in: DriveEngine.rootID, isDirectory: true)
+        #expect(clock.now - began < .milliseconds(100), "answered without waiting for the app")
+        #expect(folder.isDirectory)
+        #expect(try await engine.lookup("untitled folder", in: DriveEngine.rootID).id == folder.id)
+        #expect(try await engine.children(of: folder.id).isEmpty)
+        #expect(await made(bridge).isEmpty, "the server has not answered yet")
+        #expect(try await eventually { await made(bridge) == ["mkdir /untitled folder"] })
+    }
+
+    /// A listing of its folder while the server is making it cannot have it
+    /// yet, and does not take it away; nor does Finder asking a second time
+    /// make it twice.
+    @Test func aListingMeanwhileKeepsIt() async throws {
+        let bridge = FakeBridge()
+        let engine = try await makeEngine(bridge)
+        _ = try await engine.children(of: DriveEngine.rootID)
+        await bridge.holdNextMkdir()
+        let folder = try await engine.create("Selects", in: DriveEngine.rootID, isDirectory: true)
+        #expect(try await eventually { await bridge.isHoldingMkdir() })
+        await engine.apply(BridgeChanges(generation: 1, paths: ["/"]))
+        #expect(try await engine.children(of: DriveEngine.rootID).map(\.name).contains("Selects"))
+        await #expect(throws: VolumeError.posix(EEXIST)) {
+            _ = try await engine.create("Selects", in: DriveEngine.rootID, isDirectory: true)
+        }
+        await bridge.releaseMkdir()
+        #expect(try await eventually { await made(bridge) == ["mkdir /Selects"] })
+        await engine.apply(BridgeChanges(generation: 2, paths: ["/"]))
+        #expect(try await engine.lookup("Selects", in: DriveEngine.rootID).id == folder.id)
+    }
+
+    /// Finder's New Folder: made as "untitled folder", then renamed to what
+    /// is typed. The rename goes once the server has the folder.
+    @Test func aRenameWaitsForTheFolder() async throws {
+        let bridge = FakeBridge()
+        let engine = try await makeEngine(bridge)
+        _ = try await engine.children(of: DriveEngine.rootID)
+        await bridge.holdNextMkdir()
+        let folder = try await engine.create("untitled folder", in: DriveEngine.rootID, isDirectory: true)
+        let renaming = Task {
+            try await engine.rename(folder.id, from: DriveEngine.rootID, name: "untitled folder",
+                                    to: DriveEngine.rootID, newName: "Cuts", replacing: nil)
+        }
+        #expect(try await eventually { await bridge.isHoldingMkdir() })
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(await made(bridge).isEmpty)
+        await bridge.releaseMkdir()
+        #expect(try await renaming.value.name == "Cuts")
+        #expect(await made(bridge) == ["mkdir /untitled folder", "rename /untitled folder -> /Cuts"])
+        #expect(try await engine.lookup("Cuts", in: DriveEngine.rootID).id == folder.id)
+    }
+
+    /// A rename into a folder does not wait for folders being made elsewhere
+    /// in it: Finder's New Folder at the top of a drive during a big copy.
+    @Test func aRenameElsewhereDoesNotWait() async throws {
+        let bridge = FakeBridge()
+        await bridge.addFile("/a.txt", Data("a".utf8))
+        let engine = try await makeEngine(bridge)
+        let file = try await engine.lookup("a.txt", in: DriveEngine.rootID)
+        let parent = try await engine.create("A", in: DriveEngine.rootID, isDirectory: true)
+        #expect(try await eventually { await made(bridge) == ["mkdir /A"] })
+        await bridge.holdNextMkdir()
+        _ = try await engine.create("B", in: parent.id, isDirectory: true)
+        #expect(try await eventually { await bridge.isHoldingMkdir() })
+        _ = try await engine.rename(file.id, from: DriveEngine.rootID, name: "a.txt",
+                                    to: DriveEngine.rootID, newName: "b.txt", replacing: nil)
+        #expect(await made(bridge) == ["mkdir /A", "rename /a.txt -> /b.txt"])
+        await bridge.releaseMkdir()
+        try await engine.synchronize()
+        #expect(await made(bridge).last == "mkdir /A/B")
+    }
+
+    /// A file copied in goes once the server has the folder it is in; a
+    /// folder made in one, once that is there.
+    @Test func whatGoesInsideWaitsForTheFolder() async throws {
+        let bridge = FakeBridge()
+        let engine = try await makeEngine(bridge)
+        _ = try await engine.children(of: DriveEngine.rootID)
+        await bridge.holdNextMkdir()
+        let folder = try await engine.create("Footage", in: DriveEngine.rootID, isDirectory: true)
+        let inner = try await engine.create("Day 1", in: folder.id, isDirectory: true)
+        let file = try await engine.create("take.mov", in: inner.id, isDirectory: false)
+        _ = try await engine.write(file.id, at: 0, data: Data("frames".utf8))
+        let sending = Task { try await engine.finishWriting(file.id) }
+        #expect(try await eventually { await bridge.isHoldingMkdir() })
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(await made(bridge).isEmpty, "nothing goes before the folder it is in")
+        await bridge.releaseMkdir()
+        try await sending.value
+        #expect(await made(bridge) == ["mkdir /Footage", "mkdir /Footage/Day 1", "put /Footage/Day 1/take.mov 6"])
+        #expect(try await engine.lookup("take.mov", in: inner.id).id == file.id)
+    }
+
+    /// Folders side by side go together, not one after another.
+    @Test func siblingsGoTogether() async throws {
+        let bridge = FakeBridge()
+        let engine = try await makeEngine(bridge)
+        _ = try await engine.children(of: DriveEngine.rootID)
+        await bridge.setMkdirTakes(milliseconds: 200)
+        let clock = ContinuousClock()
+        let began = clock.now
+        for i in 0..<10 { _ = try await engine.create("Shot \(i)", in: DriveEngine.rootID, isDirectory: true) }
+        try await engine.synchronize()
+        #expect(clock.now - began < .milliseconds(1000), "ten makes of 200 ms at once, not in a row")
+        #expect(await made(bridge).count == 10)
+    }
+
+    /// Refused, an empty folder goes, as it would have had Finder waited:
+    /// the kernel is told.
+    @Test func anEmptyFolderTheServerRefusesGoes() async throws {
+        let bridge = FakeBridge()
+        let engine = try await makeEngine(bridge)
+        _ = try await engine.children(of: DriveEngine.rootID)
+        let told = Told()
+        await engine.observeChanges { ids, _ in told.add(ids) }
+        await bridge.refuseNextMkdirs(1)
+        let folder = try await engine.create("untitled folder", in: DriveEngine.rootID, isDirectory: true)
+        #expect(try await eventually {
+            (try? await engine.children(of: DriveEngine.rootID))?.contains { $0.name == "untitled folder" } == false
+        })
+        #expect(told.all.contains(folder.id))
+        await #expect(throws: VolumeError.posix(ESTALE)) { _ = try await engine.node(folder.id) }
+        await engine.shutdown()
+    }
+
+    /// With something copied into it already, a folder whose make failed
+    /// stays — nothing in it is lost — and is made again before what is in
+    /// it goes.
+    @Test func aFolderWithSomethingInItIsMadeAgain() async throws {
+        let bridge = FakeBridge()
+        let engine = try await makeEngine(bridge)
+        _ = try await engine.children(of: DriveEngine.rootID)
+        await bridge.holdNextMkdir()
+        await bridge.refuseNextMkdirs(1)
+        let folder = try await engine.create("Selects", in: DriveEngine.rootID, isDirectory: true)
+        let file = try await engine.create("a.txt", in: folder.id, isDirectory: false)
+        _ = try await engine.write(file.id, at: 0, data: Data("a".utf8))
+        await bridge.releaseMkdir()
+        #expect(try await eventually { await made(bridge) == ["mkdir /Selects"] })
+        #expect(try await engine.lookup("Selects", in: DriveEngine.rootID).id == folder.id, "kept")
+        try await engine.finishWriting(file.id)
+        #expect(await made(bridge) == ["mkdir /Selects", "mkdir /Selects", "put /Selects/a.txt 1"])
+    }
+
+    /// Refused twice running, what needed it fails, and says why.
+    @Test func whatNeedsAFolderTheServerKeepsRefusingFails() async throws {
+        let bridge = FakeBridge()
+        let engine = try await makeEngine(bridge)
+        _ = try await engine.children(of: DriveEngine.rootID)
+        await bridge.holdNextMkdir()
+        await bridge.refuseNextMkdirs(2)
+        let folder = try await engine.create("Selects", in: DriveEngine.rootID, isDirectory: true)
+        let file = try await engine.create("a.txt", in: folder.id, isDirectory: false)
+        _ = try await engine.write(file.id, at: 0, data: Data("a".utf8))
+        await bridge.releaseMkdir()
+        await #expect(throws: VolumeError.self) { try await engine.finishWriting(file.id) }
+        #expect(!(await made(bridge).contains { $0.hasPrefix("put") }))
+        #expect(try await engine.lookup("a.txt", in: folder.id).id == file.id, "still here, sent at the next sync")
+        try await engine.synchronize()
+        #expect(await made(bridge).last == "put /Selects/a.txt 1")
+    }
+
+    final class Told: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ids: Set<UInt64> = []
+        func add(_ more: Set<UInt64>) { lock.withLock { ids.formUnion(more) } }
+        var all: Set<UInt64> { lock.withLock { ids } }
     }
 }

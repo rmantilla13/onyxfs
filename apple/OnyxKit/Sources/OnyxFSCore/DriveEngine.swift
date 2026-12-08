@@ -84,6 +84,16 @@ public actor DriveEngine {
         var ended: UInt64 = 0
     }
 
+    /// A folder made here, on its way to the server: its node, where it was
+    /// made, the name change it holds until the server and the app's mirror
+    /// both have it, and the attempt under way — or the last, which failed.
+    struct Make {
+        let id: UInt64
+        let path: String
+        let names: [(folder: UInt64, name: String)]
+        var task: Task<Void, Error>
+    }
+
     let bridge: any EngineBridge
     let staging: StagingArea
     let local: LocalStore
@@ -125,6 +135,12 @@ public actor DriveEngine {
     private var namesChanged: UInt64 = 0
     /// Listings on their way, by folder.
     private var listingsOut: [UInt64: Int] = [:]
+    /// Folders made here that the server is still making, by folded path.
+    /// Finder is answered at once: a make waited on the server and then on
+    /// the app's mirror catching up, 0.6–1 s a folder (`startMaking`).
+    /// Whatever goes to the server at, under or above one waits for it first
+    /// (`madeFirst`). Nearly always none.
+    private var makes: [String: Make] = [:]
     /// Readers by file and version, the most recently used last: a file
     /// open in several places shares one, and its read-ahead.
     private var readers: [(key: String, source: any ByteSource)] = []
@@ -235,9 +251,15 @@ public actor DriveEngine {
         }
         guard !readOnly, !dir.readOnly else { throw VolumeError.posix(EACCES) }
         if isDirectory {
-            let entry = try await wrap { try await self.bridge.mkdir(path) }
-            let node = insert(entry, parent: dir.id)
+            // Here at once, and on the server before long (startMaking).
+            // Empty, as only this Mac has it: not listed until it is old.
+            var node = insert(name: name, parent: dir.id, isDirectory: true, size: 0, modified: now(),
+                              fileId: nil, version: "", localOnly: false, unsent: false)
+            node.children = [:]
+            node.listedAt = now()
+            nodes[node.id] = node
             noteMade(node, in: dir)
+            startMaking(node.id)
             return Self.public(node)
         }
         let node = insert(name: name, parent: dir.id, isDirectory: false, size: 0, modified: now(),
@@ -342,6 +364,8 @@ public actor DriveEngine {
         guard !sendingNow.contains(id) else { return }
         sendingNow.insert(id)
         defer { sendingNow.remove(id) }
+        // Into a folder made here: once the server has it.
+        if !makes.isEmpty, let node = nodes[id] { try await madeFirst([node.path]) }
         guard let state = writing[id] else { return }
         guard state.dirty, let node = nodes[id], !node.localOnly else {
             if !(state.dirty) { writing[id] = nil; await staging.remove(id) }
@@ -437,6 +461,15 @@ public actor DriveEngine {
         if !heldEmpty.isEmpty, heldEmpty.contains(id), let replacing, replacing != id, let over = nodes[replacing],
            !over.unsent, !over.localOnly, !over.isDirectory {
             try await send(id, holdingEmpty: false)
+        }
+        // A folder made here, or anything in one or going into one, moves
+        // once the server has it — and what is being made inside a folder
+        // moving, or one moved over, before it moves. Nothing else being made
+        // in the folder it goes to is waited for: a rename at the top of a
+        // drive during a big copy goes at once.
+        if !makes.isEmpty, let node = nodes[id], let to = nodes[newDirectory] {
+            try await madeFirst([node.path, Self.join(to.path, Self.stored(asked))])
+            if !makes.isEmpty, let to = nodes[newDirectory] { try await madeFirst([to.path], under: false) }
         }
         guard let node = nodes[id] else { throw VolumeError.posix(ESTALE) }
         let from = try folder(directory), to = try folder(newDirectory)
@@ -697,6 +730,7 @@ public actor DriveEngine {
 
     public func remove(_ id: UInt64, name: String, from directory: UInt64) async throws {
         lastChange = now()
+        if !makes.isEmpty, let node = nodes[id] { try await madeFirst([node.path]) }
         guard var node = nodes[id] else { throw VolumeError.posix(ESTALE) }
         if node.isDirectory {
             // rmdir takes an empty folder only. The kernel leaves that to the
@@ -815,6 +849,11 @@ public actor DriveEngine {
     /// the middle of a copy too, and they wait for it (heldEmpty).
     public func synchronize(everything: Bool = false) async throws {
         var failure: Error?
+        // Folders made here first — what is sent may be going into one — and
+        // one whose make failed is tried again.
+        if !makes.isEmpty {
+            do { try await madeFirst(["/"]) } catch { failure = error }
+        }
         for id in writing.keys where writing[id]?.dirty == true {
             do { try await send(id, holdingEmpty: !everything) } catch { failure = error }
         }
@@ -1160,6 +1199,89 @@ public actor DriveEngine {
         }
         nodes[id] = nil
         if !setAside.isEmpty { setAside = setAside.filter { nodes[$0.value] != nil } }
+    }
+
+    // MARK: - Folders made here
+
+    /// A folder made here goes to the server in the background. Finder
+    /// waited 0.6–1 s for each before: the server's make, then a pass of the
+    /// app's mirror begun after it (the bridge answers once its listing
+    /// has the folder) — after any pass already under way. A folder tree
+    /// copied in spent over a minute a hundred folders on that alone.
+    ///
+    /// Until the server and the mirror both have it, its name is changing
+    /// (`changing`): a listing of its folder meanwhile, which cannot have it
+    /// yet, does not take it away. A folder made inside one still being made
+    /// goes once its parent has; folders side by side go together, and share
+    /// the mirror's passes.
+    private func startMaking(_ id: UInt64) {
+        guard let node = nodes[id] else { return }
+        let key = Self.fold(node.path)
+        let names = makes[key]?.names ?? changing([(node.parent, node.name)])
+        let path = node.path
+        let task = Task { try await self.make(id, at: path) }
+        makes[key] = Make(id: id, path: path, names: names, task: task)
+    }
+
+    private func make(_ id: UInt64, at path: String) async throws {
+        let key = Self.fold(path)
+        do {
+            try await madeFirst([(path as NSString).deletingLastPathComponent], under: false)
+            let entry = try await wrap { try await self.bridge.mkdir(path) }
+            if nodes[id]?.path == path {
+                nodes[id]?.readOnly = entry.readOnly
+                nodes[id]?.local = entry.local
+            }
+            if let made = makes.removeValue(forKey: key) { doneChanging(made.names) }
+        } catch {
+            failedMaking(key)
+            throw error
+        }
+    }
+
+    /// The server would not make it, or could not be reached. Empty, it
+    /// goes, as it would have had Finder waited: the kernel is told, and
+    /// Finder's next look no longer has it. With something in it already
+    /// — a copy going on — it stays, and its make is tried again by whatever
+    /// needs it next, or the next sync; what is in it is not lost.
+    private func failedMaking(_ key: String) {
+        guard let made = makes[key] else { return }
+        guard let node = nodes[made.id], node.path == made.path, (node.children ?? [:]).isEmpty else { return }
+        makes[key] = nil
+        doneChanging(made.names)
+        drop(node.id)
+        changed?([node.id, node.parent], false)
+    }
+
+    /// Waits until the server has every folder made here at or above any of
+    /// `paths` — and, `under`, in them: a folder moving takes along what is
+    /// being made inside it, so that goes first. A make that failed and was
+    /// kept is tried once more; failing again, it is this call's failure.
+    private func madeFirst(_ paths: [String], under: Bool = true) async throws {
+        let folded = paths.map(Self.fold)
+        var retried: Set<String> = []
+        while !makes.isEmpty {
+            let waiting = makes.filter { key, _ in
+                folded.contains { path in
+                    key == path || Self.isWithin(path, key) || (under && Self.isWithin(key, path))
+                }
+            }
+            // Outermost first: those inside wait for it anyway.
+            guard let (key, make) = waiting.min(by: { $0.key.count < $1.key.count }) else { return }
+            do {
+                try await make.task.value
+            } catch {
+                guard makes[key]?.task == make.task else { continue }
+                if retried.contains(key) { throw error }
+                retried.insert(key)
+                startMaking(make.id)
+            }
+        }
+    }
+
+    /// Whether folded `path` is inside folded `folder`.
+    private static func isWithin(_ path: String, _ folder: String) -> Bool {
+        folder == "/" ? path != "/" : path.hasPrefix(folder + "/")
     }
 
     private func removeFromServer(_ node: Node) async throws {
