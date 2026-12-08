@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 public protocol DriveWriteAPI: Sendable {
     func updateFile(id: String, name: String?, folder: String?, filespaceId: String?) async throws
     func deleteFile(id: String) async throws
+    func setFileCreated(id: String, created: Date) async throws
     func createFolder(path: String, filespaceId: String?) async throws
     func moveFolder(from: String, to: String, filespaceId: String?) async throws
     func deleteFolder(path: String, filespaceId: String?) async throws
@@ -301,6 +302,28 @@ public actor DriveWriter {
         }
     }
 
+    /// The file at `path` was born at `date`: Finder sets a copy's birth
+    /// time after its last close, when its bytes are on their way. Recorded
+    /// with them, nearly always; else the file the server has is told. New
+    /// contents for a file already there keep its created date, as an
+    /// upload of them does.
+    public func setCreated(path: String, to date: Date) async throws {
+        if let waiting = pending[path] {
+            guard waiting.replaceOf == nil else { return }
+            pending[path]?.created = date
+            if await uploads.setCreated(waiting.job, to: date) { return }
+            // Finished: the file it became.
+            guard let id = await arrivedFile(waiting) else { return }
+            try await server { try await self.api.setFileCreated(id: id, created: date) }
+            return
+        }
+        switch await tree.item(at: path) {
+        case let .file(id)?: try await server { try await self.api.setFileCreated(id: id, created: date) }
+        case .folder?: return
+        case nil: throw Failure.posix(ENOENT, nil)
+        }
+    }
+
     public func delete(path: String) async throws {
         if let waiting = pending[path] {
             let uploaded = await arrivedFile(waiting)
@@ -472,4 +495,6 @@ extension DriveWriter: FSWriteTarget {
     }
 
     public func remove(path: String) async throws { try await delete(path: path) }
+
+    public func setCreated(path: String, created: Date) async throws { try await setCreated(path: path, to: created) }
 }

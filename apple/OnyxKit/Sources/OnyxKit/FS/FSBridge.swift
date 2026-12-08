@@ -212,8 +212,12 @@ public final class FSBridge: @unchecked Sendable {
         }
     }
 
+    /// 1984-01-24 08:00:00 UTC, which Finder sets a file's birth time to
+    /// while it copies into it (OnyxFSCore's BirthTime.busy). Never kept.
+    static func isBusyBirthTime(_ seconds: Double) -> Bool { seconds == 443_779_200 }
+
     static let readRoutes: Set<String> = ["list", "stat", "source", "data", "changes", "volume", "icon"]
-    static let writeRoutes: Set<String> = ["file", "mkdir", "rename", "item"]
+    static let writeRoutes: Set<String> = ["file", "mkdir", "rename", "item", "dates"]
 
     /// The write side (ONYXFS.md, "Writes"): Finder's changes, made on the
     /// server by the drive's writer, then answered with the entry as a
@@ -224,6 +228,9 @@ public final class FSBridge: @unchecked Sendable {
     ///     POST   /fs/v1/mkdir          { "path": "/a/new" }
     ///     POST   /fs/v1/rename         { "from": …, "to": …, "replace": false }
     ///     DELETE /fs/v1/item?path=     to the web's trash (its flag decides)
+    ///     POST   /fs/v1/dates          { "path": …, "btime": seconds } — a
+    ///                                  birth time set after the file was
+    ///                                  written (Finder sets a copy's then)
     ///
     /// A drive this account may only view answers 403 before anything is
     /// tried; the server checks each change again whatever the app thinks.
@@ -254,9 +261,18 @@ public final class FSBridge: @unchecked Sendable {
                     return FSResponder.error(400, "PUT /fs/v1/file needs ?path= and the file as its body.")
                 }
                 let modified = request.headers["x-onyx-mtime"].flatMap(Double.init).map { Date(timeIntervalSince1970: $0) }
-                let created = request.headers["x-onyx-btime"].flatMap(Double.init).map { Date(timeIntervalSince1970: $0) }
+                // Finder's in-progress marker, from a 0.5.27 extension, is no birth time.
+                let created = request.headers["x-onyx-btime"].flatMap(Double.init).flatMap { Self.isBusyBirthTime($0) ? nil : $0 }
+                    .map { Date(timeIntervalSince1970: $0) }
                 try await writer.write(path: path, from: file, modified: modified, created: created)
                 return await responder.stat(path: path)
+            case "dates":
+                guard let path = body["path"] as? String, let btime = body["btime"] as? Double,
+                      !FSBridge.isBusyBirthTime(btime) else {
+                    return FSResponder.error(400, #"The body must be {"path": "…", "btime": seconds}."#)
+                }
+                try await writer.setCreated(path: path, created: Date(timeIntervalSince1970: btime))
+                return FSResponder.json(200, ["ok": true])
             case "mkdir":
                 guard let path = body["path"] as? String else { return FSResponder.error(400, #"The body must be {"path": "…"}."#) }
                 try await writer.makeFolder(path: path)
@@ -422,6 +438,8 @@ public protocol FSWriteTarget: Sendable {
     func makeFolder(path: String) async throws
     func move(from: String, to: String, replace: Bool) async throws
     func remove(path: String) async throws
+    /// A birth time set after the file was written (POST /fs/v1/dates).
+    func setCreated(path: String, created: Date) async throws
 }
 
 /// An unzip Archive Utility could not do on a disk (`POST /fs/v1/unzip`, from

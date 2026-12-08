@@ -154,6 +154,13 @@ private actor FakeBridge: EngineBridge {
         return entry
     }
 
+    /// Birth times told after the bytes were sent, in order.
+    var bornAfter: [(path: String, date: Date)] = []
+    func setCreated(_ path: String, to date: Date) async throws {
+        calls.append("dates \(path)")
+        bornAfter.append((path, date))
+    }
+
     func delete(_ path: String) async throws {
         calls.append("delete \(path)")
         if mirrorLags, let file = files[path] { lagging[path] = file }
@@ -313,6 +320,82 @@ private func makeEngine(_ bridge: FakeBridge, holdEmptyFor: TimeInterval = Drive
         try await engine.finishWriting(file.id)
         let sent = try #require(await bridge.dates["/Old.mov"])
         #expect(sent.0 == modified && sent.1 == born, "and sent with the bytes")
+    }
+
+    /// Finder copying over files already there marks each new one busy
+    /// (1984-01-24) while it writes, and sets the original's birth time only
+    /// after the last close: the marker went up as the file's created date,
+    /// and the real one never did.
+    @Test func finderBusyBirthTimeStaysHereAndTheRealOneFollowsTheBytes() async throws {
+        let bridge = FakeBridge()
+        let engine = try await makeEngine(bridge)
+        let file = try await engine.create("IMG_1.jpg", in: DriveEngine.rootID, isDirectory: false)
+        try await engine.beginWriting(file.id, truncating: false)
+        let busy = try await engine.setCreated(file.id, to: BirthTime.busy)
+        #expect(busy.created == BirthTime.busy, "shown to Finder as it set it")
+        _ = try await engine.write(file.id, at: 0, data: Data("jpeg".utf8))
+        try await engine.finishWriting(file.id)
+        let sent = try #require(await bridge.dates["/IMG_1.jpg"])
+        #expect(sent.1 == nil, "the busy marker is not sent with the bytes")
+
+        let born = Date(timeIntervalSince1970: 1_551_000_000)
+        let node = try await engine.setCreated(file.id, to: born)
+        #expect(node.created == born)
+        #expect(await bridge.bornAfter.map(\.path) == ["/IMG_1.jpg"])
+        #expect(await bridge.bornAfter.first?.date == born)
+        // The same again, or the marker again, is nothing to tell.
+        _ = try await engine.setCreated(file.id, to: born)
+        _ = try await engine.setCreated(file.id, to: BirthTime.busy)
+        #expect(await bridge.bornAfter.count == 1)
+    }
+
+    @Test func aBirthTimeSetWhileTheBytesAreOnTheirWayFollowsThem() async throws {
+        let bridge = FakeBridge()
+        let engine = try await makeEngine(bridge)
+        let file = try await engine.create("IMG_2.jpg", in: DriveEngine.rootID, isDirectory: false)
+        try await engine.beginWriting(file.id, truncating: false)
+        _ = try await engine.setCreated(file.id, to: BirthTime.busy)
+        _ = try await engine.write(file.id, at: 0, data: Data("jpeg".utf8))
+        await bridge.holdNextPut()
+        let closing = Task { try await engine.finishWriting(file.id) }
+        while await !bridge.isHoldingPut() { await Task.yield() }
+        let born = Date(timeIntervalSince1970: 1_551_000_000)
+        _ = try await engine.setCreated(file.id, to: born)
+        #expect(await bridge.bornAfter.isEmpty, "not before the file is there")
+        await bridge.releasePut()
+        try await closing.value
+        let put = try #require(await bridge.dates["/IMG_2.jpg"])
+        #expect(put.1 == nil)
+        #expect(await bridge.bornAfter.map(\.path) == ["/IMG_2.jpg"])
+        #expect(await bridge.bornAfter.first?.date == born)
+        #expect(await bridge.calls.filter { !$0.hasPrefix("list") } == ["put /IMG_2.jpg 4", "dates /IMG_2.jpg"])
+    }
+
+    @Test func anEmptyFileHeldHereGoesUpWithTheBirthTimeSetMeanwhile() async throws {
+        let bridge = FakeBridge()
+        let engine = try await makeEngine(bridge, holdEmptyFor: 0.05)
+        let file = try await engine.create("touched", in: DriveEngine.rootID, isDirectory: false)
+        _ = try await engine.setCreated(file.id, to: BirthTime.busy)
+        try await engine.finishWriting(file.id)
+        let born = Date(timeIntervalSince1970: 1_551_000_000)
+        _ = try await engine.setCreated(file.id, to: born)
+        while await bridge.dates["/touched"] == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        let put = try #require(await bridge.dates["/touched"])
+        #expect(put.1 == born, "with the bytes, when it goes")
+        #expect(await bridge.bornAfter.isEmpty)
+    }
+
+    @Test func aBirthTimeSetOnAFileTheServerHasIsSentAndOnAFolderIsNot() async throws {
+        let bridge = FakeBridge()
+        await bridge.addFolder("/Footage")
+        await bridge.addFile("/Footage/Take 1.mov", Data("frames".utf8))
+        let engine = try await makeEngine(bridge)
+        let footage = try await engine.lookup("Footage", in: DriveEngine.rootID)
+        let take = try await engine.lookup("Take 1.mov", in: footage.id)
+        let born = Date(timeIntervalSince1970: 1_400_000_000)
+        _ = try await engine.setCreated(footage.id, to: born)
+        _ = try await engine.setCreated(take.id, to: born)
+        #expect(await bridge.bornAfter.map(\.path) == ["/Footage/Take 1.mov"])
     }
 
     @Test func changingAFileBringsItHereFirstAndSendsItWhole() async throws {

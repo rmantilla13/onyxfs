@@ -211,7 +211,7 @@ public final class FSBridgeClient: Sendable {
         if let mtime {
             request.setValue(Self.seconds(mtime.timeIntervalSince1970), forHTTPHeaderField: "X-Onyx-Mtime")
         }
-        if let btime {
+        if let btime, !BirthTime.isBusy(btime) {
             request.setValue(Self.seconds(btime.timeIntervalSince1970), forHTTPHeaderField: "X-Onyx-Btime")
         }
         let body: Data
@@ -244,6 +244,18 @@ public final class FSBridgeClient: Sendable {
 
     /// DELETE /fs/v1/item: a file goes to the web's trash (the server's trash
     /// setting decides); a folder goes with its contents.
+    /// POST /fs/v1/dates: the file at `path` was born at `btime` — Finder
+    /// sets a copy's birth time once it has closed it. Finder's in-progress
+    /// marker is not sent.
+    public func setCreated(path: String, btime: Date) async throws {
+        guard !BirthTime.isBusy(btime) else { return }
+        var request = self.request("POST", "dates", query: [])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(DatesRequest(path: path, btime: btime.timeIntervalSince1970))
+        let (body, response) = try await Self.send(request, on: bridge)
+        try Self.check(response, body)
+    }
+
     public func delete(path: String) async throws {
         let request = self.request("DELETE", "item", query: [("path", path)])
         let (body, response) = try await Self.send(request, on: writes)

@@ -158,6 +158,7 @@ export async function updateFile(id, fields = {}) {
   for (const k of ['name', 'folder', 'notes']) if (fields[k] != null) row[k] = fields[k];
   if (fields.tags !== undefined) row.tags = fields.tags;
   if (fields.metadata && typeof fields.metadata === 'object') row.metadata = { ...row.metadata, ...fields.metadata };
+  if (fields.fileCreatedAt != null) row.fileCreatedAt = fields.fileCreatedAt;
   touch(row);
   return copy(row);
 }

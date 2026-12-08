@@ -14,6 +14,9 @@ public protocol EngineBridge: Sendable {
     func mkdir(_ path: String) async throws -> BridgeEntry
     func rename(_ from: String, to: String, replace: Bool) async throws -> BridgeEntry
     func delete(_ path: String) async throws
+    /// The file at `path`, already sent, was born at `date`: Finder sets a
+    /// copy's birth time after its last close. Never Finder's busy marker.
+    func setCreated(_ path: String, to date: Date) async throws
     /// Long-polls for the folders whose listing changed since `generation`.
     func changes(since generation: UInt64) async throws -> BridgeChanges
     /// Something to read the file's bytes from — FileReader, which streams
@@ -28,6 +31,7 @@ public protocol EngineBridge: Sendable {
 }
 
 extension EngineBridge {
+    public func setCreated(_ path: String, to date: Date) async throws {}
     public func count(_ kind: TransferMeter.Kind, bytes: Int) {}
     public func unzipFailed(_ failure: UnzipFailure) async {}
 }

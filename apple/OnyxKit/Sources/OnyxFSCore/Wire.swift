@@ -6,6 +6,17 @@ import Foundation
 // These types decode what the app sends. They encode too, so a test can play
 // the app, and so the app could answer with them one day.
 
+/// Birth times as Finder uses them.
+public enum BirthTime {
+    /// 1984-01-24 08:00:00 UTC: what Finder sets a file's birth time to
+    /// while it copies into it (kMagicBusyCreationDate), then replaces with
+    /// the original's once the file is closed. The disk shows it, so Finder
+    /// knows the copy is under way; it never goes to the server.
+    public static let busy = Date(timeIntervalSince1970: 443_779_200)
+
+    public static func isBusy(_ date: Date) -> Bool { date == busy }
+}
+
 /// A file or a folder, as the bridge lists it.
 public struct FSEntry: Codable, Sendable, Hashable {
     public enum Kind: String, Codable, Sendable, Hashable {
@@ -49,7 +60,9 @@ public struct FSEntry: Codable, Sendable, Hashable {
 
     public var isDirectory: Bool { type == .dir }
     public var modified: Date { Date(timeIntervalSince1970: mtime) }
-    public var created: Date? { btime.map { Date(timeIntervalSince1970: $0) } }
+    /// Finder's in-progress marker is no birth time: files copied by 0.5.27
+    /// went up with it, and it is not shown back to Finder as theirs.
+    public var created: Date? { btime.map { Date(timeIntervalSince1970: $0) }.flatMap { BirthTime.isBusy($0) ? nil : $0 } }
 
     enum CodingKeys: String, CodingKey {
         case name, type, id, size, mtime, btime, version, local, pending, readOnly
@@ -224,6 +237,12 @@ struct RenameRequest: Codable {
     var from: String
     var to: String
     var replace: Bool
+}
+
+/// POST /fs/v1/dates: a birth time set after the file was written.
+struct DatesRequest: Codable {
+    var path: String
+    var btime: Double
 }
 
 struct ErrorReply: Codable {
