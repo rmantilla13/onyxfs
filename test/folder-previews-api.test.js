@@ -59,6 +59,7 @@ const db = await import('../lib/db.js');
 const listing = await import('../lib/file-listing.js');
 const { getPrincipal } = await import('../lib/authz.js');
 const route = await import('../app/api/files/previews/route.js');
+const filesRoute = await import('../app/api/files/route.js');
 
 const tag = Math.random().toString(36).slice(2, 8);
 const DOMAIN = 'folderpreviews.test';
@@ -115,6 +116,17 @@ before(async () => {
   for (let i = 0; i < 5; i++) await put(`${P}/Many/m${i}.jpg`, `m${i}.jpg`, 'Many');
 });
 
+/** One owner-only file in `folder` of the drive, with no row for the folder itself. */
+async function put1(folder) {
+  const key = `${P}/${folder}/only.jpg`;
+  const row = await db.createFile({
+    name: 'only.jpg', folder, url: `http://s3.test/b/${key}`, mime: 'image/jpeg', kind: 'image', size: 10,
+    storage: 's3', storageKey: key, createdBy: OWNER, visibility: 'owner',
+  });
+  made.push(row.id);
+  return row;
+}
+
 after(async () => {
   if (live) {
     for (const id of made) await db.deleteFile(id).catch(() => {});
@@ -161,10 +173,10 @@ describe('a folder’s preview', { skip }, () => {
     assert.equal(out.status, 200);
     assert.deepEqual(out.body.previews, [[]]);
     as(OWNER);
-    const mixed = await ask([{ filespace: other.id, folder: 'Shoot' }, { filespace: drive.id, folder: 'Shoot' }, null, { filespace: drive.id, folder: 'x'.repeat(2000) }]);
+    const mixed = await ask([{ filespace: other.id, folder: 'Shoot' }, { filespace: drive.id, folder: 'Shoot' }, null, { filespace: drive.id, folder: 'x'.repeat(2000) }, { filespace: drive.id, folder: 'Sho\0ot' }]);
     assert.deepEqual(mixed.body.previews[0], [], 'not their drive');
     assert.ok(mixed.body.previews[1].length > 0);
-    assert.deepEqual(mixed.body.previews[3], []);
+    assert.deepEqual(mixed.body.previews.slice(3), [[], []]);
   });
 
   test('All files previews only what its own listing of the folder would show', async () => {
@@ -203,5 +215,73 @@ describe('a folder’s preview', { skip }, () => {
     const none = await route.POST(new Request('http://app.test/api/files/previews', { method: 'POST', body: '{}' }));
     assert.equal(none.status, 400);
     assert.equal((await ask(Array.from({ length: listing.PREVIEW_MAX_FOLDERS + 1 }, () => ({ folder: '' })))).status, 400);
+  });
+});
+
+describe('a drive’s folder tree for a member', { skip }, () => {
+  const tree = async (email, over = {}) => {
+    const principal = { ...await getPrincipal(email), ...over };
+    const rows = await db.listFileFoldersForUser(principal, { storagePrefix: P, filespace: P });
+    return Object.fromEntries(rows.map((r) => [r.folder, r]));
+  };
+
+  test('counts what they may see, keeps the drive’s empty folders with what they carry', async () => {
+    await db.createFolder('Later/Empty', { filespace: P, createdBy: OWNER });
+    await db.setFolderMeta('Later/Empty', { tag: P, tags: ['hold'], createdBy: OWNER });
+    const owner = await tree(OWNER);
+    const viewer = await tree(VIEWER);
+    assert.deepEqual(Object.keys(viewer), ['Later', 'Later/Empty', 'Many', 'Shoot', 'Shoot/sub', 'Shoots']);
+    assert.deepEqual(viewer['Later/Empty'].tags, ['hold']);
+    assert.equal(viewer['Later/Empty'].count, 0);
+    assert.equal(owner.Shoot.count - viewer.Shoot.count, 1, 'someone else’s owner-only file is not counted');
+  });
+
+  test('a granted folder shows when it exists here, and not when it does not', async () => {
+    const id = (await put1('Hidden')).id;
+    assert.ok(!('Hidden' in await tree(VIEWER)), 'nothing in it they may see');
+    const granted = await tree(VIEWER, { folderGrants: ['Hidden', 'Nowhere'] });
+    assert.ok('Hidden' in granted);
+    assert.ok(!('Nowhere' in granted));
+    await db.deleteFile(id);
+  });
+});
+
+describe('a search of every drive at once (?drives=1)', { skip }, () => {
+  const search = async (who, qs = '') => {
+    as(who);
+    const res = await filesRoute.GET(new Request(`http://app.test/api/files?q=${tag}-find&limit=50${qs}`));
+    const body = await res.json();
+    return { status: res.status, names: (body.files || []).map((x) => x.name), folders: body.folders };
+  };
+
+  before(async () => {
+    const put = async (key, over = {}) => {
+      const row = await db.createFile({
+        name: key.split('/').pop(), folder: '', url: `http://s3.test/b/${key}`, mime: 'image/jpeg', kind: 'image', size: 10,
+        storage: 's3', storageKey: key, createdBy: OWNER, ...over,
+      });
+      made.push(row.id);
+      await db.sql`UPDATE files SET created_at = ${Date.now() + made.length} WHERE id = ${row.id}`;
+    };
+    await put(`${P}/${tag}-find one.jpg`);
+    await put(`${P}/${tag}-find private.jpg`, { visibility: 'owner' });
+    await put(`${Q}/${tag}-find other drive.jpg`);
+    await put(`${P}-not/${tag}-find no drive.jpg`);
+  });
+  after(() => { globalThis.__flagsOver = { library: true }; });
+
+  test('each person’s own drives, by the listing’s rules, with All files off', async () => {
+    globalThis.__flagsOver = { library: false };
+    assert.equal((await search(VIEWER)).status, 400, 'no place named, and no All files');
+    assert.deepEqual((await search(VIEWER, '&drives=1')).names, [`${tag}-find one.jpg`]);
+    assert.deepEqual((await search(OWNER, '&drives=1')).names, [`${tag}-find private.jpg`, `${tag}-find one.jpg`]);
+    assert.deepEqual((await search(BOSS, '&drives=1')).names, [`${tag}-find other drive.jpg`, `${tag}-find private.jpg`, `${tag}-find one.jpg`]);
+  });
+
+  test('someone in no drive finds nothing, and a drive they are not in stays shut', async () => {
+    const none = await search(OUTSIDER, '&drives=1');
+    assert.deepEqual([none.status, none.names], [200, []], 'nothing, never everything');
+    assert.equal((await search(OUTSIDER, `&drives=1&filespace=${drive.id}`)).status, 403);
+    assert.equal(none.folders, undefined, 'and no folder tree of the whole library with it');
   });
 });

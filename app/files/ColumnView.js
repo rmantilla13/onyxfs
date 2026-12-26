@@ -100,6 +100,34 @@ const PathColumn = memo(function PathColumn({
   );
 });
 
+/**
+ * A file in the open folder's column, memoized as the list's rows are: a click
+ * or an arrow draws again the rows it changes, not every one loaded.
+ */
+const FileRow = memo(function FileRow({ file: f, selected: isSel, tabbable, handlers, onKeyDown, labelFor, badgesFor, onMissingThumb }) {
+  const key = fileKey(f.id);
+  const drag = handlers?.dragStart;
+  return (
+    <div
+      role="option"
+      aria-selected={isSel}
+      tabIndex={tabbable ? 0 : -1}
+      className={`col-row${isSel ? ' is-selected' : ''}`}
+      data-file-id={f.id}
+      title={f.name}
+      onClick={(e) => handlers.click(e, key)}
+      onDoubleClick={(e) => handlers.dblclick(e, key)}
+      onKeyDown={(e) => onKeyDown(e, key, false)}
+      draggable={!!drag}
+      onDragStart={drag ? (e) => drag(e, key) : undefined}
+    >
+      <span className="col-thumb" aria-hidden><Thumb file={f} label={labelFor?.(f)} surface="row" onMissingThumb={onMissingThumb} /></span>
+      <span className="col-name truncate">{f.name}</span>
+      {badgesFor?.(f)}
+    </div>
+  );
+});
+
 /** A file's details, beside the column it was selected in. */
 function Details({ file, fields, rootName, labelFor, onOpenFile, width }) {
   const md = file.metadata || {};
@@ -238,7 +266,7 @@ function ColumnView({
   }, [more, onLoadMore, files.length]);
 
   // ── The open folder's column, for the keyboard and the marquee ───────────
-  const shownFolders = itemFolders.slice(0, MAX_TILES);
+  const shownFolders = useMemo(() => itemFolders.slice(0, MAX_TILES), [itemFolders]);
   const order = useMemo(() => [...shownFolders.map((f) => folderKey(f.folder)), ...files.map((f) => fileKey(f.id))], [shownFolders, files]);
   useEffect(() => { setActive((i) => Math.min(Math.max(0, i), Math.max(0, order.length - 1))); }, [order.length]);
   const rowFor = (key) => current.current?.querySelector(key.startsWith('d:')
@@ -302,15 +330,14 @@ function ColumnView({
 
   // → into the selected folder, ← up to the enclosing one; the rest is the
   // selection model's.
-  const keyDown = (e, key, isFolder) => {
+  const keyDown = useCallback((e, key, isFolder) => {
     if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
       if (e.key === 'ArrowRight') { e.preventDefault(); if (isFolder) onOpenFolder(key.slice(2)); return; }
       if (e.key === 'ArrowLeft') { e.preventDefault(); if (folder) onGoUp(); return; }
     }
     handlers.keyDown(e, key);
-  };
+  }, [folder, handlers, onOpenFolder, onGoUp]);
 
-  const drag = handlers?.dragStart;
   const tabbable = order[active] ?? order[0];
   const empty = !shownFolders.length && !files.length;
 
@@ -375,30 +402,19 @@ function ColumnView({
             </FolderDrop>
           );
         })}
-        {files.map((f) => {
-          const key = fileKey(f.id);
-          const isSel = selected.has(f.id);
-          return (
-            <div
-              key={f.id}
-              role="option"
-              aria-selected={isSel}
-              tabIndex={key === tabbable ? 0 : -1}
-              className={`col-row${isSel ? ' is-selected' : ''}`}
-              data-file-id={f.id}
-              title={f.name}
-              onClick={(e) => handlers.click(e, key)}
-              onDoubleClick={(e) => handlers.dblclick(e, key)}
-              onKeyDown={(e) => keyDown(e, key, false)}
-              draggable={!!drag}
-              onDragStart={drag ? (e) => drag(e, key) : undefined}
-            >
-              <span className="col-thumb" aria-hidden><Thumb file={f} label={labelFor?.(f)} surface="row" onMissingThumb={onMissingThumb} /></span>
-              <span className="col-name truncate">{f.name}</span>
-              {badgesFor?.(f)}
-            </div>
-          );
-        })}
+        {files.map((f) => (
+          <FileRow
+            key={f.id}
+            file={f}
+            selected={selected.has(f.id)}
+            tabbable={fileKey(f.id) === tabbable}
+            handlers={handlers}
+            onKeyDown={keyDown}
+            labelFor={labelFor}
+            badgesFor={badgesFor}
+            onMissingThumb={onMissingThumb}
+          />
+        ))}
         {more && <div ref={sentinel} className="col-note small muted">Loading more…</div>}
         {empty && <p className="col-note small muted">{pending ? 'Loading…' : emptyText}</p>}
       </div>

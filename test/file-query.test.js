@@ -9,7 +9,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  buildFileQuery, buildFolderCountQuery, buildTrashQuery, artifactClauses, nextCursor, sortSpec, encodeCursor, decodeCursor, SORT_KEYS, FILE_COLUMNS,
+  buildFileQuery, buildFolderCountQuery, buildFolderPicturesQuery, buildTrashQuery, artifactClauses, nextCursor, sortSpec, encodeCursor, decodeCursor, SORT_KEYS, FILE_COLUMNS,
 } from '../lib/file-query.js';
 import { drivePatterns } from '../lib/drive-access.js';
 
@@ -534,5 +534,35 @@ describe('the trash query', () => {
     for (const n of used) assert.ok(n >= 1 && n <= params.length);
     assert.equal(limit, 500);
     assert.equal(buildTrashQuery({ principal: member, limit: -3 }).limit, 50);
+  });
+});
+
+describe('folder pictures: one statement for a screen of tiles', () => {
+  const arms = (principal) => {
+    const q = buildFolderPicturesQuery({ folders: ['A', '50%_b'], per: 4, storagePrefix: 'dr_ve', principal });
+    return { ...q, parts: q.text.split('UNION ALL') };
+  };
+
+  test('every placeholder is bound, and every folder has its own arm', () => {
+    const { text, params, parts } = arms(viewer);
+    assert.deepEqual([...new Set(placeholders(text))].sort((a, b) => a - b), params.map((_, i) => i + 1));
+    assert.equal(parts.length, 2);
+  });
+
+  test('each arm carries the listing\'s own access, drive and trash rules', () => {
+    // An arm without them would show a member someone else's pictures.
+    const bare = (t) => t.replace(/\$\d+/g, '$');
+    for (const principal of [viewer, admin]) {
+      const { parts } = arms(principal);
+      const listing = buildFileQuery({ opts: { folderPrefix: 'A', pictured: true, storagePrefix: 'dr_ve' }, principal }).text;
+      const where = bare(listing).match(/WHERE ([\s\S]*?)\nORDER BY/)[1];
+      for (const part of parts) assert.ok(bare(part).includes(where), 'an arm lost part of the listing\'s WHERE');
+    }
+  });
+
+  test('% and _ in a folder or a drive prefix are literal', () => {
+    const { params } = arms(admin);
+    assert.ok(params.includes('50\\%\\_b/%'));
+    assert.ok(params.includes('dr\\_ve/%'));
   });
 });

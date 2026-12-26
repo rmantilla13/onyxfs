@@ -96,6 +96,11 @@ struct SigV4Tests {
         #expect(SigV4.uriEncode("files/ü.mov", keepSlash: true) == "files/%C3%BC.mov")
     }
 
+    @Test func testHexIsTwoLowercaseDigitsPerByte() {
+        #expect(SigV4.hex(UInt8.min...UInt8.max) == (0...255).map { String(format: "%02x", $0) }.joined())
+        #expect(SigV4.hex([]) == "")
+    }
+
     @Test func testAmzDateIsUTCAndFixedFormat() {
         #expect(SigV4.amzDate(when) == "20260921T023000Z")
     }

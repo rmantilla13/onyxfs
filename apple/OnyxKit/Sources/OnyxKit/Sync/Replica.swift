@@ -163,6 +163,13 @@ public struct Replica: Codable, Sendable, Equatable {
     @discardableResult
     public mutating func apply(changed: [FileItem], deleted: [String], folders listed: [String]? = nil,
                                foldersTag tag: String? = nil, cursor newCursor: Int64? = nil) -> Diff {
+        // A quiet page, as most are: nothing in it can move the tree, and
+        // finding that out below costs a walk of every file, twice.
+        if changed.isEmpty, deleted.isEmpty, listed == nil {
+            if tag != foldersTag { foldersTag = nil }
+            if let newCursor { cursor = max(cursor, newCursor) }
+            return Diff()
+        }
         let before = folders
         var diff = Diff()
 
@@ -237,7 +244,16 @@ public struct Replica: Codable, Sendable, Equatable {
     /// slashes. File parents and folder ids both go through this, so they
     /// always agree.
     public static func clean(_ path: String) -> String {
-        path.split(separator: "/", omittingEmptySubsequences: true).joined(separator: "/")
+        // Clean already, as nearly every one is: no slash first, last or
+        // after another. Asked of every file, each time the tree is walked.
+        let slash = UInt8(ascii: "/")
+        var last = slash, clean = true
+        for byte in path.utf8 {
+            if byte == slash, last == slash { clean = false; break }
+            last = byte
+        }
+        if clean, last != slash { return path }
+        return path.split(separator: "/", omittingEmptySubsequences: true).joined(separator: "/")
     }
 
     static func unique(_ ids: [String]) -> [String] {

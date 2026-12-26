@@ -282,6 +282,13 @@ export async function softDeleteFile(id, { trashKey = null, deletedBy = null } =
   Object.assign(row, { deletedAt: now(), trashKey, deletedBy, updatedAt: now(), seq: nextSeq() });
   return copy(row);
 }
+// As the real two: live rows only, and each trashed with a seq of its own.
+export async function getLiveFiles(ids = []) { return ids.map((id) => s().files.get(id)).filter((f) => f && !f.deletedAt).map(copy); }
+export async function softDeleteFiles(ids = [], { deletedBy = null } = {}) {
+  const live = (await getLiveFiles(ids)).map((f) => f.id);
+  for (const id of live) await softDeleteFile(id, { deletedBy });
+  return live;
+}
 // lib/trash-move.js's three, with the real queries' WHERE clauses.
 export async function setTrashKeyIfUnmoved(id, { trashKey, storageKey } = {}) {
   const row = s().files.get(id);
@@ -403,6 +410,7 @@ export async function listFilesForUser(opts = {}, p = {}) {
   }
   return { files, cursor: null, total: files.length };
 }
+export const listFolderPictures = async (folders) => folders.map(() => []);
 export async function listFileFoldersForUser(p = {}, opts = {}) {
   const { files } = await listFilesForUser({ storagePrefix: opts.storagePrefix }, p);
   const counts = new Map();

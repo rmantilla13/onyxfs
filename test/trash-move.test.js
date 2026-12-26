@@ -121,6 +121,14 @@ describe('the move', () => {
     assert.deepEqual(w.calls, []);
   });
 
+  test('storage settings that cannot be read copy nothing, and the row is not pointed at a copy that is not there', async () => {
+    const w = world([trashed()], { objects: ['team/Cuts/A.mov'] });
+    w.deps.s3CopyObject = async () => false; // what lib/storage.js answers without a bucket to use
+    assert.equal(await moveTrashedObject('f1', { deps: w.deps }), 'not-ready');
+    assert.equal(w.files.get('f1').trashKey, null);
+    assert.deepEqual([...w.bucket], ['team/Cuts/A.mov']);
+  });
+
   test('a copy that fails leaves the row and the object as they were, to be tried again', async () => {
     const w = world([trashed()], { objects: [] });
     await assert.rejects(() => moveTrashedObject('f1', { deps: w.deps }), /NoSuchKey/);

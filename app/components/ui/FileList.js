@@ -185,15 +185,22 @@ function FileList({
     resize.current.observe(el);
   }, []);
 
-  const layout = narrow ? NARROW_LAYOUT : {};
-  let trailing = TRAILING;
-  let shown = fitColumns(columns, width, { ...layout, trailing });
-  if (shown.length < columns.length) {
-    trailing = TRAILING_WITH_COUNT;
-    shown = fitColumns(columns, width, { ...layout, trailing });
-  }
-  const waiting = columns.slice(shown.length);
-  const style = { '--filelist-cols': columnTemplate(shown, { ...layout, trailing }) };
+  // The same array until the columns or the width change: every memoized row
+  // (and the folder rows, through `before`) takes `shown` as a prop.
+  const today = new Date().toDateString();
+  const { shown, waiting, style } = useMemo(() => {
+    const layout = narrow ? NARROW_LAYOUT : {};
+    let trailing = TRAILING;
+    let fit = fitColumns(columns, width, { ...layout, trailing });
+    if (fit.length < columns.length) {
+      trailing = TRAILING_WITH_COUNT;
+      fit = fitColumns(columns, width, { ...layout, trailing });
+    }
+    return { shown: fit, waiting: columns.slice(fit.length), style: { '--filelist-cols': columnTemplate(fit, { ...layout, trailing }) } };
+    // `today` is not read: the rows say Today and Yesterday as they are drawn
+    // (FieldValue), so a new day draws them all again.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [columns, width, narrow, today]);
 
   useEffect(() => {
     setActive((i) => Math.min(Math.max(0, i), Math.max(0, files.length - 1)));

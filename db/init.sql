@@ -11,7 +11,7 @@
 -- library indexes the app builds CONCURRENTLY appear here in the plain form,
 -- which on a fresh database is instant.
 --
--- Statements: 167
+-- Statements: 168
 
 CREATE TABLE IF NOT EXISTS "user" (
   id              TEXT PRIMARY KEY,
@@ -273,6 +273,8 @@ CREATE INDEX IF NOT EXISTS files_folder_modified_idx ON files (folder, (coalesce
 CREATE INDEX IF NOT EXISTS files_folder_file_created_idx ON files (folder, (coalesce(file_created_at, created_at)), id) WHERE deleted_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS files_folder_mime_idx ON files (folder, (coalesce(mime, '')), id) WHERE deleted_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS files_folder_path_idx ON files (folder text_pattern_ops) WHERE deleted_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS files_live_key_idx ON files (storage_key text_pattern_ops) INCLUDE (size) WHERE deleted_at IS NULL;
 

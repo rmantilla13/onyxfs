@@ -488,8 +488,10 @@ export async function DELETE(req) {
   const name = await canonicalIn(scope, url.searchParams.get('name'));
   if (!(await canModifyFolder(name, principal, { driveRole: scope.driveRole, tag: scope.tag }))) return forbidden();
 
-  // Global, read here and never from the request.
+  // Global, read here and never from the request, which can only have it
+  // refused: a page from before the trash was turned off promised a Trash.
   const flags = principal.flags;
+  if (flags.trash === false && url.searchParams.get('expect') === 'trash') return bad('The trash is turned off. Reload the page to delete for good.', 409);
   const files = await listFolderSubtreeFiles(name);
   const drivePrefixes = scope.scoped ? [] : (await listFilespaces()).map((f) => f.prefix);
   const plan = planFolderDelete({ name, files, prefix: scope.prefix, scoped: scope.scoped, drivePrefixes });

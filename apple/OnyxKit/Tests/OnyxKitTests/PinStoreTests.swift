@@ -358,6 +358,23 @@ struct PinStoreTests {
         #expect(await store.usage() == 0)
     }
 
+    @Test func filesUnpinnedWhileTheyWaitTheirTurnAreNotFetched() async throws {
+        // Keep Offline turned off part way through a large folder.
+        let store = try PinStore(directory: try tempFolder())
+        let gate = Gate()
+        let downloads = FakeDownloads(gate: gate)
+        await store.pin([pinFolder(""), pinFile("f10")])
+        let scope = self.scope, index = FakeIndex((1...10).map { file("f\($0)", "f\($0).bin") })
+        let pass = Task { await store.reconcile(scope: scope, index: index, download: downloads.download) }
+        await until { await downloads.started == 3 }
+        await store.unpin(pinFolder(""))
+        await gate.open()
+        let report = await pass.value
+        #expect(await downloads.started == 4, "the three under way, and the one still pinned")
+        #expect(report.downloaded == 1 && report.failed.isEmpty)
+        #expect(await store.localCopy(scope: scope, fileId: "f10", etag: "v1") != nil)
+    }
+
     @Test func callsDuringAPassShareOneMoreWithTheLatestIndex() async throws {
         // A tick every fifteen seconds through an hours-long download: one
         // pass waits behind it, not one per tick, and it reads the latest.
