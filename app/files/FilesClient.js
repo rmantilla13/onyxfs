@@ -225,6 +225,13 @@ async function fetchListing({ filespaceId, folder, query, kinds, sort, flat = fa
 const heldCollections = heldList();
 
 /**
+ * The server renders (`initial`) this page has had, used or not. The router
+ * brings one again on Back from another page, and on a drive reopened within
+ * half a minute; files may have been renamed or deleted since it was made.
+ */
+const takenRenders = new WeakSet();
+
+/**
  * `drives` are the filespaces this person may open (listFilespacesForSpace);
  * `filespaceId` is the drive being shown ('' is All files). `library` says
  * whether there is an All files at all (lib/authz.js libraryOpen); without
@@ -320,7 +327,17 @@ export default function FilesClient({
   // Columns always show one folder at a time; every other layout may flatten.
   const flat = display.flatten && display.layout !== 'column';
   const layout = display.layout;
-  const [selected, setSelected] = useState(() => new Set());
+  const [selected, setSelectedIds] = useState(() => new Set());
+  // Select all may have pages to load before it selects (selectAll). Setting
+  // the selection meanwhile calls it off, even when that changes nothing:
+  // Escape with nothing selected, a click on the one file already selected.
+  const [selectingAll, setSelectingAll] = useState(false);
+  const selectionSets = useRef(0);
+  const setSelected = useCallback((next) => {
+    selectionSets.current++;
+    setSelectingAll(false);
+    setSelectedIds(next);
+  }, []);
   // The Mac app's offline and Finder actions, when running inside it.
   const mac = useMacApp();
   // What it keeps offline, as marks on the cards, rows, folders and drives
@@ -415,6 +432,8 @@ export default function FilesClient({
       // Not kept if the listings were dropped while it was on its way.
       if (!after && asked === prefetching.current) listingCache.set(key, data);
       if (token !== requestRef.current) return; // superseded
+      // Asked before a rename and answered after it: it may have the old name.
+      if (quiet && asked !== prefetching.current) return fetchPageRef.current(null, true);
       if (after) {
         const all = [...filesRef.current, ...(data.files || [])];
         setFiles(all);
@@ -451,10 +470,13 @@ export default function FilesClient({
   // After anything that changes files: drop every cached listing (which
   // folders a move or an upload touched is not worth working out) and fetch.
   // `generation` counts those changes, for what keeps listings of its own
-  // (the Column layout's other columns).
+  // (the Column layout's other columns). `load` and `refresh` fetch what is
+  // open by the time they are called: after a slow change, that may be
+  // another folder.
   const [generation, setGeneration] = useState(0);
-  const load = useCallback(() => { listingCache.clear(); prefetching.current = new Map(); setGeneration((g) => g + 1); return fetchPage(null); }, [fetchPage]);
-  const refresh = useCallback(() => { listingCache.clear(); prefetching.current = new Map(); setGeneration((g) => g + 1); return fetchPage(null, true); }, [fetchPage]);
+  const dropListings = useCallback(() => { listingCache.clear(); prefetching.current = new Map(); setGeneration((g) => g + 1); }, []);
+  const load = useCallback(() => { dropListings(); return fetchPageRef.current(null); }, [dropListings]);
+  const refresh = useCallback(() => { dropListings(); return fetchPageRef.current(null, true); }, [dropListings]);
 
   // Opening a folder, changing the sort, searching: from the cache when it
   // has this listing — at once, and refetched quietly behind it if it is not
@@ -466,6 +488,7 @@ export default function FilesClient({
     setFiles(hit.files || []);
     setCursor(hit.cursor || null);
     setLoading(false);
+    setLoadingMore(false);
     setError(null);
     landedRef.current?.(currentKey);
     if (!hit.fresh) fetchPage(null, true);
@@ -518,6 +541,7 @@ export default function FilesClient({
       const r = await fetch(`/api/files/folders${filespaceId ? `?filespace=${encodeURIComponent(filespaceId)}` : ''}`);
       if (!r.ok) return;
       const data = await r.json();
+      if (filespaceId !== live.current.filespaceId) return; // another drive is open by now
       setFolders(data.folders || []);
     } catch {}
   }, [filespaceId, loadUsage]);
@@ -537,7 +561,10 @@ export default function FilesClient({
     if (!initial) return;
     setFolders(initial.folders || []);
     treeFor.current = initial.filespaceId;
+    const taken = takenRenders.has(initial);
+    takenRenders.add(initial);
     if (initial.key === restoredKey.current) { restoredKey.current = null; return; }
+    if (taken) return;
     listingCache.set(initial.key, { files: initial.files, cursor: initial.cursor });
     // A server render of the listing already on screen (router.refresh) is
     // fresher than what is showing: take it.
@@ -546,6 +573,7 @@ export default function FilesClient({
       setFiles(initial.files || []);
       setCursor(initial.cursor || null);
       setLoading(false);
+      setLoadingMore(false);
     }
   }, [initial]);
 
@@ -691,13 +719,13 @@ export default function FilesClient({
   // acting on rows that were no longer on screen.
   // Only on a real change: not on mounting (the way back from a file puts
   // back what was selected), and not when an effect is merely run again.
-  const listedAs = useRef(JSON.stringify([folder, query, kinds, filespaceId, flat]));
+  const listedAs = useRef(JSON.stringify([folder, query, kinds, filespaceId, flat, collectionId]));
   useEffect(() => {
-    const now = JSON.stringify([folder, query, kinds, filespaceId, flat]);
+    const now = JSON.stringify([folder, query, kinds, filespaceId, flat, collectionId]);
     if (now === listedAs.current) return;
     listedAs.current = now;
     setSelected(new Set());
-  }, [folder, query, kinds, filespaceId, flat]);
+  }, [folder, query, kinds, filespaceId, flat, collectionId, setSelected]);
 
   // What is listed follows what is asked for — a folder, a view's settings, a
   // search — once per change: a view sets several at once, and they land in
@@ -713,14 +741,15 @@ export default function FilesClient({
   // page after the one currently held.
   useEffect(() => {
     const el = sentinelRef.current;
-    if (!el || !cursor || loading || loadingMore) return;
+    // Not while Select all loads them: a page asked for here calls it off.
+    if (!el || !cursor || loading || loadingMore || selectingAll) return;
     const io = new IntersectionObserver((entries) => {
       if (entries.some((e) => e.isIntersecting)) fetchPage(cursor);
     // Two screens ahead, so the next page is in before the end is reached.
     }, { rootMargin: '200%' });
     io.observe(el);
     return () => io.disconnect();
-  }, [cursor, loading, loadingMore, fetchPage]);
+  }, [cursor, loading, loadingMore, selectingAll, fetchPage]);
 
   // Facet counts come from the loaded rows, so they always describe what is
   // actually on screen rather than the whole bucket.
@@ -732,6 +761,16 @@ export default function FilesClient({
     () => (hasAnyFacet(facets) ? files.filter((f) => fileMatchesFacets(f, facets, schema)) : files),
     [files, facets, schema]
   );
+  // What a filter hides is not left selected, or Delete would take it unseen.
+  // Not through setSelected: nobody is selecting, so a Select all goes on.
+  useEffect(() => {
+    if (!hasAnyFacet(facets)) return;
+    const shown = new Set(visible.map((f) => f.id));
+    setSelectedIds((prev) => {
+      const next = new Set([...prev].filter((id) => shown.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [visible, facets]);
 
   // The open folder's own subfolders, shown above its files so a folder can
   // be opened, dropped on and right-clicked from the main pane, not only from
@@ -1154,6 +1193,7 @@ export default function FilesClient({
     const one = n === 1 ? files.find((f) => f.id === ids[0]) : null;
     const gone = new Set(ids);
     setFiles((prev) => prev.filter((f) => !gone.has(f.id)));
+    listingCache.clear();
     setSelected((s) => { const next = new Set(s); ids.forEach((id) => next.delete(id)); return next; });
     // The server decides trash-vs-purge from its own flag state.
     const task = startActivity({
@@ -1217,12 +1257,10 @@ export default function FilesClient({
     const { failed, undoable, why } = await runFileDeletes(ids);
     load();
     loadFolders();
-    if (failed) toast.error(`${failed} of ${n} could not be removed.${why}`);
-    else if (undoable.length) {
-      toast.success(`${one ? `“${one.name}”` : `${n} files`} moved to Trash.`, {
-        action: { label: 'Undo', onClick: () => restoreFromTrash(undoable) },
-      });
-    } else toast.success(`${n} file${n === 1 ? '' : 's'} deleted.`);
+    const undo = undoable.length ? { action: { label: 'Undo', onClick: () => restoreFromTrash(undoable) } } : undefined;
+    if (failed) toast.error(`${failed} of ${n} could not be removed.${why}`, undo);
+    else if (undo) toast.success(`${one ? `“${one.name}”` : `${n} files`} moved to Trash.`, undo);
+    else toast.success(`${n} file${n === 1 ? '' : 's'} deleted.`);
   };
 
   // ── Folders ───────────────────────────────────────────────────────────────
@@ -1705,6 +1743,7 @@ export default function FilesClient({
     if (name == null || !saved) return;
     // Keep the signed URLs the grid already has; the PATCH row is unsigned.
     setFiles((prev) => prev.map((x) => (x.id === f.id ? { ...x, name: saved.file?.name || name, storageKey: saved.file?.storageKey ?? x.storageKey } : x)));
+    dropListings();
     if (saved.objectMoved === false) toast.error(`Renamed to “${name}” here; the stored file keeps its old name. Open its filespace to rename it there too.`);
     else toast.success(`Renamed to “${name}”.`);
   };
@@ -1825,34 +1864,41 @@ export default function FilesClient({
   // Select all means the whole folder, not the hundred rows loaded so far:
   // the rest are fetched first (up to SELECT_ALL_CAP), so a select-all and a
   // drag moves everything in it. A filter narrows it as it does the grid.
-  const [selectingAll, setSelectingAll] = useState(false);
   const selectAll = async () => {
+    // While a folder loads, the rows on screen may still be the last one's.
+    if (loading || selectingAll) return;
     let rows = files;
     let after = cursor;
     if (after) {
       const token = requestRef.current;
+      const sets = selectionSets.current;
+      // The listing or the selection changed under us.
+      const calledOff = () => token !== requestRef.current || sets !== selectionSets.current;
       setSelectingAll(true);
       try {
         while (after && rows.length < SELECT_ALL_CAP) {
           const page = await fetchListing({ filespaceId, folder, query, kinds, sort, flat, collection: collectionId }, after, Math.min(SELECT_ALL_PAGE, SELECT_ALL_CAP - rows.length));
-          if (token !== requestRef.current) return; // the listing changed under us
+          if (calledOff()) return;
           rows = [...rows, ...page.files];
           after = page.cursor;
         }
-        // A page the scroll had asked for would add its files a second time.
-        if (loadingMore) { ++requestRef.current; setLoadingMore(false); }
-        setFiles(rows);
-        setCursor(after);
       } catch (e) {
+        if (calledOff()) return;
         toast.error(`Could not load the rest of this folder: ${e.message}`);
       } finally {
-        setSelectingAll(false);
+        // Called off by a selection, this is off already, or on for a newer run.
+        if (sets === selectionSets.current) setSelectingAll(false);
       }
+      // A page the scroll had asked for would add its files a second time.
+      if (loadingMore) { ++requestRef.current; setLoadingMore(false); }
+      setFiles(rows);
+      setCursor(after);
     }
     const pick = hasAnyFacet(facets) ? rows.filter((f) => fileMatchesFacets(f, facets, schema)) : rows;
     // Every folder shown too, as Finder's ⌘A does, and the selection's
-    // Move and Delete take them along.
-    sel.setKeys([...itemFolders.map((f) => folderKey(f.folder)), ...pick.map((f) => fileKey(f.id))]);
+    // Move and Delete take them along. Those shown now: a filter put on
+    // since hides them.
+    sel.setKeys([...itemFoldersRef.current.map((f) => folderKey(f.folder)), ...pick.map((f) => fileKey(f.id))]);
     if (after) toast.success(`Selected the first ${pick.length.toLocaleString()}. Move them, then select all again for the rest.`);
   };
 
@@ -2538,7 +2584,7 @@ export default function FilesClient({
       selectAll();
       return;
     }
-    if (e.key === 'Escape' && (selected.size || sel.selectedFolders.size) && !e.target?.closest?.('.ctx-menu, .menu')) {
+    if (e.key === 'Escape' && (selected.size || sel.selectedFolders.size || selectingAll) && !e.target?.closest?.('.ctx-menu, .menu')) {
       sel.clear();
     }
   };
@@ -2632,7 +2678,12 @@ export default function FilesClient({
     holdPictures([...document.querySelectorAll('.files-pane [data-file-id] img')].map((i) => i.currentSrc || i.src));
     setHandoff(f.id, { row: f, currentSrc: shown, natural: null });
     rememberReturn({ href: `${window.location.pathname}${window.location.search}`, listingKey: currentKey, fileId: f.id });
-    listingCache.extend(currentKey, { files, cursor });
+    // Kept anew when a rename has dropped it: Back would load its first page only.
+    // Not as fresh, so Back asks again. Not while the listing loads, or after that
+    // failed: these rows may be the last folder's.
+    if (!listingCache.extend(currentKey, { files, cursor }) && !loading && !error) {
+      listingCache.set(currentKey, { files, cursor, fresh: false });
+    }
     // A tap opens rather than selects: it comes back unselected.
     returnSlot.save({
       filespaceId, folder, query, kinds, sort, facets, viewId, display, files, cursor, scrollY: window.scrollY, focusId: f.id,
@@ -2660,7 +2711,7 @@ export default function FilesClient({
       n.has(f.id) ? n.delete(f.id) : n.add(f.id);
       return n;
     });
-  }, []);
+  }, [setSelected]);
 
   const openFolderItem = useCallback((path) => {
     arrival.current = { key: listingKey({ filespaceId, folder: cleanFolder(path), query, kinds, sort, flat }), at: Date.now() };
@@ -2881,7 +2932,7 @@ export default function FilesClient({
       for (const k of keys) next.add(k);
       sel.setKeys(next, { focus: keys[keys.length - 1] });
     },
-    onClear: () => { if (selected.size || sel.selectedFolders.size) sel.clear(); },
+    onClear: () => { if (selected.size || sel.selectedFolders.size || selectingAll) sel.clear(); },
     // The keyboard carries on from the last item the rectangle took.
     onEnd: (keys) => { if (keys.length) sel.focusItem(keys[keys.length - 1], { scroll: false }); },
   });
@@ -3027,8 +3078,8 @@ export default function FilesClient({
   // The search chip's "change it": the top bar's palette, with the search in it.
   const editQuery = () => window.dispatchEvent(new CustomEvent('onyx:open-palette', { detail: { query } }));
   const loadMoreColumn = useCallback(() => {
-    if (cursorRef.current && !loading && !loadingMore) fetchPageRef.current(cursorRef.current);
-  }, [loading, loadingMore]);
+    if (cursorRef.current && !loading && !loadingMore && !selectingAll) fetchPageRef.current(cursorRef.current);
+  }, [loading, loadingMore, selectingAll]);
 
   const canMoveSel = selected.size > 0 && canForSome(selected, files, 'edit', { canWrite });
   const canDeleteSel = selected.size > 0 && canForSome(selected, files, 'delete', { canWrite });
