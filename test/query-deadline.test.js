@@ -49,7 +49,9 @@ describeDb('driver-level query deadlines', () => {
   before(async () => {
     ({ default: postgres } = await import('postgres'));
     ({ withQueryDeadlines } = await import('../lib/db.js'));
-    raw = postgres(URL_, { prepare: false, max: 1, idle_timeout: 20, transform: { undefined: null } });
+    // 1, not the app's 20: a client the wrapper has replaced closes once idle,
+    // and this file cannot finish before it does.
+    raw = postgres(URL_, { prepare: false, max: 1, idle_timeout: 1, transform: { undefined: null } });
     sql = withQueryDeadlines(raw, 700);
   });
 
