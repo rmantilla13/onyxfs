@@ -116,6 +116,9 @@ function loadViewers() {
   ]).then(([a, b]) => {
     viewers.FileOpening = a.default;
     viewers.QuickLook = b.default;
+    // Then the file page's own code and styles, which a first open would
+    // otherwise fetch one after the other once its data is in.
+    import('@/app/components/file/FileDetail').catch(() => {});
   }, (e) => { viewers.promise = null; throw e; });
   return viewers.promise;
 }
@@ -138,12 +141,16 @@ const MARQUEE_SKIP = [
 // How many files Select all will load and select in one go. Beyond it, a
 // folder is moved a few thousand at a time.
 const SELECT_ALL_CAP = 5000;
+// The most rows one listing request answers with (lib/file-query.js).
+const SELECT_ALL_PAGE = 500;
 // Downloading the selection: past this many it asks first, and the files
 // start this far apart, which browsers take better than all at once.
 const DOWNLOAD_ASK = 10;
 const DOWNLOAD_GAP_MS = 350;
 // Moves in flight at once: each is a copy and a delete in the bucket.
 const MOVE_PARALLEL = 6;
+// Files put in the trash per request (POST /api/files/trash).
+const TRASH_BATCH = 200;
 // Files per restore request: what POST /api/files/trash/restore takes.
 const RESTORE_BATCH = 200;
 // Folders asked at once what a delete of them would take (?summary=).
@@ -200,8 +207,8 @@ const historyState = () => {
  * through everything beneath the folder instead (lib/views.js listingOpts,
  * which the server render uses too).
  */
-async function fetchListing({ filespaceId, folder, query, kinds, sort, flat = false, collection = '' }, after = null) {
-  const p = listingParams({ folder, query, kinds, sort, flat }, { filespaceId, cursor: after, collection });
+async function fetchListing({ filespaceId, folder, query, kinds, sort, flat = false, collection = '' }, after = null, limit = null) {
+  const p = listingParams({ folder, query, kinds, sort, flat }, { filespaceId, cursor: after, collection, limit });
   const r = await fetch(`/api/files?${p}`);
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `Request failed (${r.status})`);
   const data = await r.json();
@@ -395,8 +402,18 @@ export default function FilesClient({
     else if (!quiet) setLoading(true);
     setError(null);
     try {
-      const data = await fetchListing({ filespaceId, folder, query, kinds, sort, flat, collection: collectionId }, after);
-      if (!after) listingCache.set(key, data);
+      const ask = () => fetchListing({ filespaceId, folder, query, kinds, sort, flat, collection: collectionId }, after);
+      // Pointed at a moment ago: that answer is already on its way (prefetch,
+      // below). Taken over, so that a second click asks for itself, and given
+      // a second: a request that hangs must not hold the folder shut.
+      const asked = prefetching.current;
+      const early = !after && !quiet && asked.get(key);
+      if (early) asked.delete(key);
+      const data = await (early
+        ? Promise.race([early, new Promise((_, no) => { setTimeout(no, 1000); })]).catch(ask)
+        : ask());
+      // Not kept if the listings were dropped while it was on its way.
+      if (!after && asked === prefetching.current) listingCache.set(key, data);
       if (token !== requestRef.current) return; // superseded
       if (after) {
         const all = [...filesRef.current, ...(data.files || [])];
@@ -425,6 +442,9 @@ export default function FilesClient({
     }
   }, [folder, query, kinds, sort, flat, filespaceId, collectionId]);
 
+  // The listings being prefetched, key → promise: a click that comes before
+  // one lands waits for it rather than asking again.
+  const prefetching = useRef(new Map());
   const fetchPageRef = useRef(fetchPage);
   fetchPageRef.current = fetchPage;
 
@@ -433,8 +453,8 @@ export default function FilesClient({
   // `generation` counts those changes, for what keeps listings of its own
   // (the Column layout's other columns).
   const [generation, setGeneration] = useState(0);
-  const load = useCallback(() => { listingCache.clear(); setGeneration((g) => g + 1); return fetchPage(null); }, [fetchPage]);
-  const refresh = useCallback(() => { listingCache.clear(); setGeneration((g) => g + 1); return fetchPage(null, true); }, [fetchPage]);
+  const load = useCallback(() => { listingCache.clear(); prefetching.current = new Map(); setGeneration((g) => g + 1); return fetchPage(null); }, [fetchPage]);
+  const refresh = useCallback(() => { listingCache.clear(); prefetching.current = new Map(); setGeneration((g) => g + 1); return fetchPage(null, true); }, [fetchPage]);
 
   // Opening a folder, changing the sort, searching: from the cache when it
   // has this listing — at once, and refetched quietly behind it if it is not
@@ -453,18 +473,18 @@ export default function FilesClient({
   }, [currentKey, fetchPage]);
 
   // Prefetch: pointing at a folder for a moment fetches its first page into
-  // the cache, so the click that follows shows it with no wait. One at a
-  // time, and not for a listing the cache already has fresh.
-  const prefetching = useRef(null);
+  // the cache, so the click that follows shows it with no wait. Not for a
+  // listing the cache already has fresh, nor kept if the listings were
+  // dropped while it was on its way: it may be from before the change.
   const prefetch = useCallback((path) => {
     const params = { filespaceId, folder: path, query, kinds, sort, flat };
     const key = listingKey(params);
-    if (listingCache.isFresh(key) || prefetching.current === key) return;
-    prefetching.current = key;
-    fetchListing(params)
-      .then((data) => listingCache.set(key, data))
-      .catch(() => {})
-      .finally(() => { if (prefetching.current === key) prefetching.current = null; });
+    const asked = prefetching.current;
+    if (listingCache.isFresh(key) || asked.has(key)) return;
+    const data = fetchListing(params);
+    asked.set(key, data);
+    data.then((d) => { if (prefetching.current.get(key) === data) listingCache.set(key, d); }, () => {})
+      .finally(() => { if (asked.get(key) === data) asked.delete(key); });
   }, [filespaceId, query, kinds, sort, flat]);
   const hover = useRef({ path: null, timer: null });
   const onFolderHover = (e) => {
@@ -476,7 +496,8 @@ export default function FilesClient({
     if (path === null || path === folder) return;
     hover.current.timer = setTimeout(() => prefetch(path), 70);
   };
-  useEffect(() => () => clearTimeout(hover.current.timer), []);
+  // Opened before the pointer had rested on it: nothing left to prefetch.
+  useEffect(() => () => clearTimeout(hover.current.timer), [folder]);
 
   // The folder tree, loaded once per filespace and again only after an upload
   // or a removal changes what is in a folder. It used to ride along with every
@@ -1125,9 +1146,9 @@ export default function FilesClient({
   // once, rather than when the last answer is in: a large selection on a
   // slow line still takes a moment, and nothing here needs to wait for it.
   // One that could not be removed is back with the caller's reload, which
-  // says how many. → { failed, undoable }: undoable is only what the server
-  // says it put in the trash — never a file it deleted for good, whatever
-  // this page took the flag to be.
+  // says how many. → { failed, undoable, why }: undoable is only what the
+  // server says is in the trash — never a file it deleted for good, whatever
+  // this page took the flag to be — and `why` its reason for the failed ones.
   const runFileDeletes = async (ids) => {
     const n = ids.length;
     const one = n === 1 ? files.find((f) => f.id === ids[0]) : null;
@@ -1140,6 +1161,30 @@ export default function FilesClient({
       done: 0, total: n, detail: countOf(0, n, 'files'),
     });
     let finished = 0;
+    // To the trash in batches, one request each, when that is what this page
+    // promised: turned off since it was opened, the server refuses and nothing
+    // is deleted. With the trash off, or on a server from before the batches
+    // (405), each file is deleted by itself.
+    if (flags.trash) {
+      const undoable = [];
+      let failed = 0;
+      let why = '';
+      let batched = true;
+      for (let i = 0; i < n; i += TRASH_BATCH) {
+        const batch = ids.slice(i, i + TRASH_BATCH);
+        const send = () => fetch('/api/files/trash', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids: batch }),
+        }).catch(() => null);
+        // No answer is asked for once more: the batch may well have gone.
+        const r = await send() || await send();
+        if (i === 0 && r?.status === 405) { batched = false; break; }
+        const d = await r?.json().catch(() => null);
+        if (r?.ok && d) { undoable.push(...d.trashed); failed += d.refused.length; } else { failed += batch.length; if (d?.error) why = ` ${d.error}`; }
+        finished = Math.min(n, i + TRASH_BATCH);
+        task.update({ done: finished, detail: countOf(finished, n, 'files') });
+      }
+      if (batched) { task.end(); return { failed, undoable, why }; }
+    }
     const results = await Promise.all(ids.map((id) => fetch(`/api/files/${id}`, { method: 'DELETE' }).catch(() => null).then(async (r) => {
       finished++;
       task.update({ done: finished, detail: countOf(finished, n, 'files') });
@@ -1149,6 +1194,7 @@ export default function FilesClient({
     return {
       failed: results.filter((r) => !r.ok).length,
       undoable: results.filter((r) => r.ok && r.trashed).map((r) => r.id),
+      why: '',
     };
   };
 
@@ -1168,10 +1214,10 @@ export default function FilesClient({
       destructive: !flags.trash,
     });
     if (!ok) return;
-    const { failed, undoable } = await runFileDeletes(ids);
+    const { failed, undoable, why } = await runFileDeletes(ids);
     load();
     loadFolders();
-    if (failed) toast.error(`${failed} of ${n} could not be removed.`);
+    if (failed) toast.error(`${failed} of ${n} could not be removed.${why}`);
     else if (undoable.length) {
       toast.success(`${one ? `“${one.name}”` : `${n} files`} moved to Trash.`, {
         action: { label: 'Undo', onClick: () => restoreFromTrash(undoable) },
@@ -1407,7 +1453,7 @@ export default function FilesClient({
     });
     try {
       for (let round = 0; round < 1000; round++) {
-        const d = await fetch(`/api/files/folders?name=${encodeURIComponent(path)}${fsQuery}`, { method: 'DELETE' }).catch(() => null);
+        const d = await fetch(`/api/files/folders?name=${encodeURIComponent(path)}${fsQuery}${flags.trash ? '&expect=trash' : ''}`, { method: 'DELETE' }).catch(() => null);
         if (!d) { lastError = 'Could not reach Onyx.'; break; }
         const body = await d.json().catch(() => ({}));
         if (!d.ok) { lastError = body.error || `HTTP ${d.status}`; break; }
@@ -1619,7 +1665,7 @@ export default function FilesClient({
       const d = await runFileDeletes(ids);
       removed += ids.length - d.failed;
       trashed.push(...d.undoable);
-      if (d.failed) problems.push(`${d.failed} of ${ids.length} files could not be removed.`);
+      if (d.failed) problems.push(`${d.failed} of ${ids.length} files could not be removed.${d.why}`);
     }
     sel.clear();
     load();
@@ -1788,11 +1834,13 @@ export default function FilesClient({
       setSelectingAll(true);
       try {
         while (after && rows.length < SELECT_ALL_CAP) {
-          const page = await fetchListing({ filespaceId, folder, query, kinds, sort, flat }, after);
+          const page = await fetchListing({ filespaceId, folder, query, kinds, sort, flat, collection: collectionId }, after, Math.min(SELECT_ALL_PAGE, SELECT_ALL_CAP - rows.length));
           if (token !== requestRef.current) return; // the listing changed under us
           rows = [...rows, ...page.files];
           after = page.cursor;
         }
+        // A page the scroll had asked for would add its files a second time.
+        if (loadingMore) { ++requestRef.current; setLoadingMore(false); }
         setFiles(rows);
         setCursor(after);
       } catch (e) {
@@ -2844,6 +2892,9 @@ export default function FilesClient({
   // changes, so a memoized card or row re-renders only for its own file,
   // selection or tab stop — not for a click on its neighbour.
   const labelFor = kindLabel;
+  // Expiry is told by the UTC day, as the dates are read (lib/dam.js): a new
+  // one draws every row's badges again.
+  const day = Math.floor(Date.now() / 864e5);
   const badgesFor = useCallback((f) => {
     const e = flags.usageRights ? expiryState(f, schema) : null;
     const expiry = e === 'expired' ? <span className="tag tag-danger">Expired</span>
@@ -2852,7 +2903,8 @@ export default function FilesClient({
     const review = flags.review ? reviewBadges(f) : null;
     const kept = marks?.file(f) ? <OfflineMark title={fileKeptWords(f) || undefined} /> : null;
     return expiry || review || kept ? <>{expiry}{review}{kept}</> : null;
-  }, [flags.usageRights, flags.review, schema, marks, fileKeptWords]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flags.usageRights, flags.review, schema, marks, fileKeptWords, day]);
   const itemHandlers = useMemo(
     () => ({ ...sel.handlers, dragStart: canWrite ? onDragFile : undefined, dragFolder: canWrite ? onDragFolder : undefined }),
     [sel.handlers, canWrite, onDragFile, onDragFolder],
@@ -3401,7 +3453,8 @@ export default function FilesClient({
           prefetch={{
             rootRef: mainRef,
             router,
-            selectedId: selected.size === 1 && !sel.selectedFolders.size ? [...selected][0] : null,
+            // Not one being opened: its page is already on the way.
+            selectedId: !opening && selected.size === 1 && !sel.selectedFolders.size ? [...selected][0] : null,
             find: prefetchFind,
           }}
         />

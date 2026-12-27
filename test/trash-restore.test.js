@@ -14,29 +14,29 @@ import assert from 'node:assert/strict';
 delete process.env.DATABASE_URL;
 delete process.env.POSTGRES_URL;
 const { restoreTrashed, restoreTrashedFiles } = await import('../lib/trash-restore.js');
+const { s3UniqueKey } = await import('../lib/storage.js');
 
 const CFG = { provider: 's3', bucket: 'b', accessKeyId: 'k', secretAccessKey: 's' };
 
 /**
  * A row and a bucket, and the calls made on them. `onRestore(row)`, when
  * given, runs before restoreFile decides — what a mover does in between.
+ * `failLook` is the look at the bucket, counted from 1, that it does not answer.
  */
-function world(row, { objects = [], others = [], onRestore = null } = {}) {
+function world(row, { objects = [], others = [], onRestore = null, failLook = 0 } = {}) {
   const file = { ...row };
   const bucket = new Set(objects);
   const calls = [];
+  let looks = 0;
   const deps = {
     getFileById: async () => ({ ...file }),
     storageKeyInUse: async (key) => others.includes(key),
     storageForKey: async (cfg) => cfg,
-    s3ObjectExists: async (_cfg, key) => bucket.has(key),
-    s3UniqueKey: async (_cfg, key) => {
-      const dot = key.lastIndexOf('.');
-      for (let n = 2; ; n++) {
-        const k = `${key.slice(0, dot)} (${n})${key.slice(dot)}`;
-        if (!bucket.has(k) && !others.includes(k)) return k;
-      }
+    s3ObjectExistsStrict: async (_cfg, key) => {
+      if (++looks === failLook) throw new Error('503 Slow Down');
+      return bucket.has(key);
     },
+    s3UniqueKey,
     s3MoveObject: async (_cfg, from, to) => {
       if (!bucket.has(from)) throw new Error(`NoSuchKey ${from}`);
       if (bucket.has(to)) throw new Error(`would overwrite ${to}`);
@@ -105,6 +105,25 @@ describe('restoreTrashed', () => {
     assert.equal(out.name, 'Take 1 (2).mov');
     assert.equal(w.file.storageKey, 'team/Cuts/Take 1 (2).mov');
     assert.ok(w.bucket.has('team/Cuts/Take 1 (2).mov'), 'its bytes are where the row says, whatever the mover deletes next');
+  });
+
+  test('…and deleted a moment later: the copy comes back under its own name', async () => {
+    const w = world(trashed({ trashKey: TRASH }), { objects: [KEY, TRASH] });
+    setTimeout(() => w.bucket.delete(KEY), 50);
+    const out = await restoreTrashed(trashed({ trashKey: TRASH }), { cfg: CFG, deps: w.deps });
+    assert.equal(out.movedTo, null);
+    assert.equal(out.name, 'Take 1.mov');
+    assert.deepEqual([...w.bucket], [KEY]);
+  });
+
+  test('a look at the bucket that fails: nothing is written over, and the file waits in the trash', async () => {
+    // Its key holds an object no row has: asked about now, a second later, and by s3UniqueKey.
+    await Promise.all([1, 2, 3].map(async (failLook) => {
+      const w = world(trashed({ trashKey: TRASH }), { objects: [KEY, TRASH], failLook });
+      await assert.rejects(restoreTrashed(trashed({ trashKey: TRASH }), { cfg: CFG, deps: w.deps }), /503/, `look ${failLook}`);
+      assert.deepEqual(w.calls, []);
+      assert.ok(w.file.deletedAt);
+    }));
   });
 
   test('a name taken by a newer file: beside it, under the name the key has', async () => {

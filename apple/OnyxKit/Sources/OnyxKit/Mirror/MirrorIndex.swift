@@ -303,6 +303,8 @@ public struct MirrorIndex: Sendable, PinnableIndex {
     /// format characters such as the joiner inside an emoji are part of the
     /// name.
     static func safeName(_ raw: String) -> String {
+        // Most names: printable ASCII and no "/", a file name as it is.
+        if !raw.isEmpty, raw != ".", raw != "..", raw.utf8.allSatisfy({ (0x20..<0x7F).contains($0) && $0 != 0x2F }) { return raw }
         var scalars = String.UnicodeScalarView()
         for s in raw.unicodeScalars {
             if s == "/" { scalars.append(":") }

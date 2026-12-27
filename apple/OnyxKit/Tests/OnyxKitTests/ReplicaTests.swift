@@ -192,6 +192,13 @@ struct ReplicaTests {
 }
 
 struct SyncDomainTests {
+    @Test func aFolderPathHasNoEmptyParts() {
+        for (path, clean) in ["": "", "/": "", "//": "", "a": "a", "a/b/c": "a/b/c", "/a/b": "a/b", "a/b/": "a/b",
+                              "a//b": "a/b", "//a///b//": "a/b", "é/日本": "é/日本", "/é//日本/": "é/日本", " / ": " / "] {
+            #expect(Replica.clean(path) == clean)
+        }
+    }
+
     @Test func identifiersRoundTrip() {
         for d in [SyncDomain.library, .drive(id: "7c1b-uuid")] {
             #expect(SyncDomain(identifier: d.identifier) == d)

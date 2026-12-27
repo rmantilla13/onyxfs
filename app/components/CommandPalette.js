@@ -101,12 +101,9 @@ export default function CommandPalette({ open, onClose, drives = [], library = n
     const t = setTimeout(async () => {
       try {
         const qs = `q=${encodeURIComponent(term)}&limit=${MAX_FILES}&folders=0&sort=new`;
-        const one = (drive) => fetch(drive ? `/api/files?${qs}&filespace=${encodeURIComponent(drive)}` : `/api/files?${qs}`)
+        const found = await fetch(`/api/files?${qs}${perDrive ? '&drives=1' : ''}`)
           .then((r) => (r.ok ? r.json() : { files: [] })).then((d) => d.files || []).catch(() => []);
-        const found = (await Promise.all(perDrive ? drives.map((d) => one(d.id)) : [one('')])).flat();
-        // Newest first across the drives, as one drive's answer comes.
-        found.sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
-        if (mine === seq.current) setFiles(found.slice(0, MAX_FILES));
+        if (mine === seq.current) setFiles(found);
       } finally {
         if (mine === seq.current) setSearching(false);
       }

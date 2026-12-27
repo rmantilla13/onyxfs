@@ -59,7 +59,9 @@ public struct SigV4 {
     /// A digest or MAC, as lowercase hex. Any byte sequence: CryptoKit's
     /// digests are Sequences of UInt8 but not DataProtocol.
     static func hex<Bytes: Sequence>(_ bytes: Bytes) -> String where Bytes.Element == UInt8 {
-        bytes.map { String(format: "%02x", $0) }.joined()
+        // Not String(format:): a folder's listing asks this of every file in it.
+        let digits = Array("0123456789abcdef".utf8)
+        return String(decoding: bytes.flatMap { [digits[Int($0 >> 4)], digits[Int($0 & 15)]] }, as: UTF8.self)
     }
 
     static func sha256Hex(_ s: String) -> String { hex(SHA256.hash(data: Data(s.utf8))) }

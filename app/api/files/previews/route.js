@@ -60,7 +60,7 @@ export async function POST(req) {
   for (const [i, item] of items.entries()) {
     const filespace = typeof item?.filespace === 'string' ? item.filespace : '';
     const raw = typeof item?.folder === 'string' ? item.folder : '';
-    if (raw.length > 1024) continue;
+    if (raw.length > 1024 || raw.includes('\0')) continue; // Postgres refuses a NUL, and every folder is asked together
     const folder = cleanFolder(raw);
     if (!groups.has(filespace)) groups.set(filespace, []);
     groups.get(filespace).push({ i, folder });

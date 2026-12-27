@@ -2412,7 +2412,13 @@ select.display-select { -webkit-appearance: none; appearance: none; padding-righ
   background: none; color: var(--ink);
   font: inherit; font-size: var(--t-sm); text-align: left;
   cursor: pointer; -webkit-user-select: none; user-select: none;
+  /* Thousands may be loaded: a change in one leaves the others' layout and
+     paint alone. (content-visibility: auto is no better here: the column then
+     stands empty while it scrolls fast.) */
+  contain: content;
 }
+/* On paper a row at a page break would be cut in two. */
+@media print { .col-row { contain: none; } }
 .col-row:hover { background: var(--hover-bg); }
 .col-row.is-folder .col-name { font-weight: 500; }
 /* The way down: each column's open folder, quietly. */

@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server';
-import { createFile, getFilespaceForUser, storageKeyInUse, claimUploadKey, issueUploadKey, previewKeysInUse, requestProxy, canonicalFolder } from '@/lib/db';
+import { createFile, getFilespaceForUser, storageKeyInUse, claimUploadKey, issueUploadKey, previewKeysInUse, requestProxy, canonicalFolder, listFilespaces } from '@/lib/db';
 import { nfc } from '@/lib/folder-ops';
 import { requirePrincipal, uploadCheck, can, refusal } from '@/lib/authz';
+import { drivePatterns } from '@/lib/drive-access';
 import { listFilesPage, listFolderTree, storagePrefixFor } from '@/lib/file-listing';
 import { collectionFor, collectionListing } from '@/lib/collection-scope';
 import { presignFileUrls, getStorageConfig, storageMode, cfgForFilespace, s3HeadObject, s3DeleteObject } from '@/lib/storage';
@@ -45,14 +46,20 @@ export async function GET(req) {
   // Filespace scope (Space is filespace-aware): restrict to this filespace's prefix.
   const storagePrefix = await storagePrefixFor(email, url.searchParams.get('filespace'), principal);
   if (storagePrefix === null) return NextResponse.json({ error: 'No access to that drive.' }, { status: 403 });
+  // `drives=1`: every drive this person can open, together — what the search
+  // palette asks for where there is no All files.
+  const inDrives = storagePrefix === undefined && url.searchParams.get('drives') === '1'
+    ? (principal.isAdmin ? drivePatterns(await listFilespaces()) : principal.drivePatterns?.mine || [])
+    : undefined;
   // No drive named is All files — when there is one. A collection names its
   // own drive (below).
-  if (storagePrefix === undefined && !url.searchParams.get('collection')) {
+  if (storagePrefix === undefined && !inDrives && !url.searchParams.get('collection')) {
     const lib = can(principal, 'library.use');
     if (!lib.ok) return refusal(lib);
   }
 
   const opts = {
+    inDrives,
     folder: folderParam === null ? undefined : folderParam,
     folderPrefix: folderPrefix === null ? undefined : folderPrefix,
     q: url.searchParams.get('q') || undefined,
@@ -94,7 +101,7 @@ export async function GET(req) {
   const page = await listFilesPage({ principal, opts, storagePrefix });
   // `folders=0` skips the tree; the web library fetches it separately from
   // /api/files/folders. Other callers still get it with the first page.
-  const withFolders = !opts.cursor && url.searchParams.get('folders') !== '0';
+  const withFolders = !opts.cursor && !inDrives && url.searchParams.get('folders') !== '0';
   const folders = withFolders ? await listFolderTree({ principal, storagePrefix }) : undefined;
   return NextResponse.json({ ...page, folders });
 }

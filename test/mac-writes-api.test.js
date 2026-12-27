@@ -209,7 +209,7 @@ async function moveStreamed({ token, cookie } = {}, body) {
 const folders = {
   create: (who, body) => call(foldersRoute.POST, '/api/files/folders', { method: 'POST', body, ...who }),
   move: (who, body) => call(foldersRoute.PATCH, '/api/files/folders', { method: 'PATCH', body, ...who }),
-  remove: (who, name, filespace = 'd1') => call(foldersRoute.DELETE, `/api/files/folders?name=${encodeURIComponent(name)}&filespace=${filespace}`, { method: 'DELETE', ...who }),
+  remove: (who, name, filespace = 'd1', more = '') => call(foldersRoute.DELETE, `/api/files/folders?name=${encodeURIComponent(name)}&filespace=${filespace}${more}`, { method: 'DELETE', ...who }),
   list: (who, filespace = 'd1') => call(foldersRoute.GET, `/api/files/folders?filespace=${filespace}`, who),
 };
 
@@ -609,6 +609,17 @@ describe('the Mac’s writes', () => {
     assert.ok(row(f.id).deletedAt);
     assert.equal([...globalThis.__mw.folders.keys()].length, 0);
     assert.ok(!stored('team/Day One/Cam A/'), 'markers go too');
+  });
+
+  test('a page that promised the Trash is refused once it is off; the flag itself is still the server’s', async () => {
+    const f = await upload(mac(ED), { folder: 'Day 1' });
+    globalThis.__mw.settings.set('features.flags', { trash: false });
+    const refused = await folders.remove(web(ED), 'Day 1', 'd1', '&expect=trash');
+    assert.equal(refused.status, 409);
+    assert.match(refused.body.error, /trash is turned off/);
+    assert.equal(row(f.id).deletedAt, null);
+    assert.equal((await folders.remove(web(ED), 'Day 1')).body.trashed, false);
+    assert.equal(row(f.id), undefined, 'asked plainly, it goes for good');
   });
 });
 
@@ -2029,6 +2040,41 @@ describe('a person’s own Trash (/api/files/trash), and the Undo after a delete
     await trashFile(mac(ED), f.id);
     assert.deepEqual((await myTrash(web(ED2))).body.files.map((x) => x.id), [f.id]);
     assert.equal((await putBack(web(ED2), [f.id])).body.restored[0].restored, true);
+  });
+
+  test('a selection goes in one request, by the rules of one file’s delete', async () => {
+    const trashAll = (who, ids) => call(trashListRoute.POST, '/api/files/trash', { method: 'POST', body: { ids }, ...who });
+    const a = await upload(mac(ED));
+    const b = await upload(mac(ED), { name: 'Take 2.mov' });
+    const c = await upload(mac(ED), { filespaceId: 'd2' });
+    // DV views d1 and is not in d2; VR's role cannot delete at all.
+    assert.deepEqual((await trashAll(web(DV), [a.id, c.id])).body, { trashed: [], refused: [a.id, c.id] });
+    assert.equal((await trashAll(web(VR), [a.id])).status, 403);
+    assert.equal(row(a.id).deletedAt, null, 'nothing went');
+
+    const seq = row(b.id).seq;
+    assert.deepEqual((await trashAll(web(ED), [a.id, b.id, 'gone'])).body, { trashed: [a.id, b.id], refused: [] });
+    assert.ok(row(a.id).seq > seq && row(b.id).seq > row(a.id).seq, 'each has a sequence of its own, so devices see it go');
+    assert.equal(row(a.id).deletedBy, ED);
+    const went = row(a.id).seq;
+    const again = (await trashAll(web(ED), [a.id, b.id, 'gone'])).body;
+    assert.deepEqual([again.trashed.sort(), again.refused], [[a.id, b.id].sort(), []], 'sent again, its answer lost: the same answer, so Undo has them all');
+    assert.equal(row(a.id).seq, went, 'and nothing done twice');
+    assert.deepEqual((await trashAll(web(DV), [a.id])).body, { trashed: [], refused: [] }, 'nothing said of them to anyone who could not restore them');
+    await afterResponseSettled();
+    assert.ok(stored(`_trash/${a.id}/team/Cuts/Take 1.mov`) && !stored('team/Cuts/Take 1.mov'), 'the objects follow');
+    assert.equal((await putBack(web(ED), [a.id, b.id])).body.restored.length, 2);
+
+    // One whose own delete is still moving its object: in the answer, but not moved a second time.
+    const going = await upload(mac(ED), { name: 'Take 3.mov' });
+    Object.assign(row(going.id), { deletedAt: Date.now(), deletedBy: ED });
+    assert.deepEqual((await trashAll(web(ED), [going.id, b.id])).body, { trashed: [b.id, going.id], refused: [] });
+    await afterResponseSettled();
+    assert.ok(stored('team/Cuts/Take 3.mov') && !stored('team/Cuts/Take 2.mov'), 'left to the delete that has it');
+
+    globalThis.__mw.settings.set('features.flags', { trash: false });
+    assert.equal((await trashAll(web(ED), [a.id])).status, 404, 'with the trash off it is refused, never deleted for good');
+    assert.equal(row(a.id).deletedAt, null);
   });
 
   test('a drive’s viewer, and anyone outside the drive, have no say in its trash', async () => {

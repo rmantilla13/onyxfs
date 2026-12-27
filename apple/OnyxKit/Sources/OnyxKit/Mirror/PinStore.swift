@@ -464,7 +464,11 @@ public actor PinStore {
 
         lastFree = nil
         var needed: [MirrorEntry] = []
-        for entry in wanted where needsDownload(entry, scope: scope) {
+        for (i, entry) in wanted.enumerated() {
+            // Each is a look at the disk: Finder, which asks this actor for
+            // every file it opens, gets its turn in between.
+            if i % 256 == 255 { await Task.yield() }
+            guard needsDownload(entry, scope: scope) else { continue }
             if isWaiting(entry, scope: scope) { report.waiting += 1 } else { needed.append(entry) }
         }
         var full = false, unavailable = false
@@ -530,7 +534,10 @@ public actor PinStore {
     /// this actor for local copies on every read. Written straight into
     /// .incoming, on the store's own disk, so the rename is all that is left.
     private nonisolated func fetch(_ entry: MirrorEntry, scope: String, download: Download) async -> Done {
-        guard let fileId = entry.fileId else { return Done(outcome: .dropped, reserved: entry.size) }
+        // Unpinned while it waited its turn: not fetched only to be thrown away.
+        guard let fileId = entry.fileId, await !isUnpinned(entry, fileId: fileId, scope: scope) else {
+            return Done(outcome: .dropped, reserved: entry.size)
+        }
         let staged = await incomingFolder().appendingPathComponent(UUID().uuidString)
         do { try await download(entry, staged) } catch {
             try? FileManager.default.removeItem(at: staged)
@@ -542,13 +549,19 @@ public actor PinStore {
         return Done(outcome: await place(staged, entry: entry, fileId: fileId, scope: scope), reserved: entry.size)
     }
 
+    /// Whether nothing pins it any more; a wait it owed is then forgotten.
+    private func isUnpinned(_ entry: MirrorEntry, fileId: String, scope: String) -> Bool {
+        if isPinned(scope: scope, entry: entry) { return false }
+        failures[Self.key(scope, fileId)] = nil
+        return true
+    }
+
     /// Rename a staged download into place and record it; then the old
     /// version, if any, goes.
     private func place(_ staged: URL, entry: MirrorEntry, fileId: String, scope: String) -> Outcome {
         let fm = FileManager.default
-        guard isPinned(scope: scope, entry: entry) else {
+        if isUnpinned(entry, fileId: fileId, scope: scope) {
             try? fm.removeItem(at: staged)
-            failures[Self.key(scope, fileId)] = nil
             return .dropped
         }
         guard let size = Self.fileSize(at: staged) else {
