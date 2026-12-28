@@ -48,6 +48,13 @@ describe('createListingCache', () => {
     assert.equal(c.size, 0);
   });
 
+  test('set with fresh: false is shown and refetched, as an older one is', () => {
+    const c = createListingCache({ now: clock() });
+    c.set('k', { files: [1], cursor: 'c1', fresh: false });
+    assert.deepEqual(c.get('k'), { files: [1], cursor: 'c1', fresh: false });
+    assert.equal(c.isFresh('k'), false);
+  });
+
   test('bounded, dropping the least recently used', () => {
     const c = createListingCache({ max: 2 });
     c.set('a', { files: [] });
