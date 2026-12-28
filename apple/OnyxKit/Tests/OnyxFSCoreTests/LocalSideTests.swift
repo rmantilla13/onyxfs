@@ -111,7 +111,8 @@ private func scratch(_ name: String) -> URL {
         for path in ["/Shoot/.DS_Store", "/Shoot/Day 1/._Take 1.mov", "/Shoot 2/.DS_Store"] {
             try await store.createFile(path)
         }
-        try await store.setAttribute("com.apple.FinderInfo", of: "/Shoot/Day 1", to: Data([1]))
+        let info = Data(count: 9) + Data([1]) + Data(count: 22) // Finder info: 32 bytes
+        try await store.setAttribute("com.apple.FinderInfo", of: "/Shoot/Day 1", to: info)
         #expect(await store.names(in: "/Shoot") == [".DS_Store"], "Day 1 is the drive's, not this Mac's")
         #expect(await store.names(in: "/").isEmpty)
 
@@ -120,7 +121,7 @@ private func scratch(_ name: String) -> URL {
             let current = try reopened ? LocalStore(directory: dir) : store
             #expect(await current.names(in: "/Selects") == [".DS_Store"])
             #expect(await current.names(in: "/Selects/Day 1") == ["._Take 1.mov"])
-            #expect(try await current.attribute("com.apple.FinderInfo", of: "/Selects/Day 1") == Data([1]))
+            #expect(try await current.attribute("com.apple.FinderInfo", of: "/Selects/Day 1") == info)
             #expect(await current.names(in: "/Shoot").isEmpty)
             #expect(await !current.exists("/Shoot/Day 1/._Take 1.mov"))
             #expect(await current.names(in: "/Shoot 2") == [".DS_Store"], "only starts with the name")
@@ -135,6 +136,123 @@ private func scratch(_ name: String) -> URL {
         await again.move("/Selects", to: "/Picks")
         #expect(await again.disk.appends == before)
         #expect(await again.subtree("/Picks").isEmpty)
+    }
+
+    @Test func anItemIsFoundAsTheVolumeComparesNames() async throws {
+        let dir = scratch("names")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try LocalStore(directory: dir)
+        // Tagged as the kernel named it when it was copied (decomposed, as
+        // typed); listed next time as the web keeps it (composed, the space
+        // at its end trimmed), in another case.
+        try await store.setAttribute("com.apple.metadata:_kMDItemUserTags", of: "/Cafe\u{301} /Take.mov", to: Data("red".utf8))
+        #expect(try await store.attribute("com.apple.metadata:_kMDItemUserTags", of: "/CAF\u{C9}/take.MOV") == Data("red".utf8))
+        await store.move("/café", to: "/Café 2")
+        #expect(await store.attributeNames(of: "/Café 2/Take.mov") == ["com.apple.metadata:_kMDItemUserTags"])
+        await store.removeAttributes(under: "/café 2/take.mov")
+        #expect(await store.attributeNames(of: "/Café 2/Take.mov").isEmpty)
+    }
+
+    /// A folder named with capitals: the attributes of what is in it follow
+    /// it, go with it, and are as they were after a reopen.
+    @Test func aCapitalisedFoldersAttributesGoWithIt() async throws {
+        let dir = scratch("capitals")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let info = Data(count: 8) + Data([0, 0x0C]) + Data(count: 22) // a red label
+        var store = try LocalStore(directory: dir)
+        try await store.createFile("/Day One/.DS_Store")
+        try await store.setAttribute("com.apple.quarantine", of: "/Day One/Take 1.mov", to: Data("q".utf8))
+        try await store.setAttribute("com.apple.FinderInfo", of: "/Day One", to: info)
+        await store.move("/Day One", to: "/Selects")
+        for reopened in [false, true] {
+            if reopened { store = try LocalStore(directory: dir) }
+            #expect(await store.names(in: "/Selects") == [".DS_Store"])
+            #expect(try await store.attribute("com.apple.quarantine", of: "/Selects/Take 1.mov") == Data("q".utf8))
+            #expect(try await store.attribute("com.apple.FinderInfo", of: "/Selects") == info)
+            #expect(await store.attributeNames(of: "/Day One/Take 1.mov").isEmpty)
+            #expect(await store.attributeNames(of: "/Day One").isEmpty)
+        }
+        await store.remove("/Selects")
+        for reopened in [false, true] {
+            if reopened { store = try LocalStore(directory: dir) }
+            #expect(await store.names(in: "/Selects").isEmpty)
+            #expect(await store.attributeNames(of: "/Selects/Take 1.mov").isEmpty)
+            #expect(await store.attributeNames(of: "/Selects").isEmpty)
+        }
+        // Deleted as the drive's (on the web, or here): the same.
+        try await store.setAttribute("com.apple.quarantine", of: "/Footage/Day 1/a.mov", to: Data("q".utf8))
+        await store.removeAttributes(under: "/Footage")
+        #expect(await store.attributeNames(of: "/footage/day 1/a.mov").isEmpty)
+        #expect(try await LocalStore(directory: dir).attributeNames(of: "/Footage/Day 1/a.mov").isEmpty)
+    }
+
+    @Test func renamedByCaseAnItemKeepsItsAttributes() async throws {
+        let dir = scratch("case")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try LocalStore(directory: dir)
+        try await store.createFile("/.Notes")
+        try await store.setAttribute("com.apple.metadata:_kMDItemUserTags", of: "/.Notes", to: Data("red".utf8))
+        await store.move("/.Notes", to: "/.notes")
+        #expect(await store.names(in: "/") == [".notes"])
+        #expect(try await store.attribute("com.apple.metadata:_kMDItemUserTags", of: "/.notes") == Data("red".utf8))
+        #expect(try await LocalStore(directory: dir).attribute("com.apple.metadata:_kMDItemUserTags", of: "/.notes") == Data("red".utf8))
+    }
+
+    /// As rename(2): the item renamed over another takes its place with its
+    /// own attributes, and the other's go — a stale quarantine flag, or
+    /// Finder info saying what opens it, would be wrong on the new file.
+    @Test func renamedOverAnotherTheOthersAttributesGo() async throws {
+        let dir = scratch("over")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let blobs = dir.appendingPathComponent("blobs")
+        let store = try LocalStore(directory: dir)
+        try await store.setAttribute("com.apple.quarantine", of: "/Report.pages", to: Data("q".utf8))
+        try await store.setAttribute("com.apple.ResourceFork", of: "/Report.pages", to: Data(repeating: 1, count: 10_000))
+        try await store.setAttribute("com.apple.provenance", of: "/Report.pages.tmp", to: Data([1]))
+        await store.move("/Report.pages.tmp", to: "/Report.pages")
+        #expect(await store.attributeNames(of: "/Report.pages") == ["com.apple.provenance"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: blobs.path).isEmpty, "the fork's blob too")
+        #expect(try await LocalStore(directory: dir).attributeNames(of: "/Report.pages") == ["com.apple.provenance"])
+
+        // One with none of its own takes none of the other's either.
+        try await store.setAttribute("com.apple.quarantine", of: "/a.txt", to: Data("q".utf8))
+        await store.move("/b.txt", to: "/A.TXT")
+        #expect(await store.attributeNames(of: "/a.txt").isEmpty)
+    }
+
+    @Test func finderInfoIsThirtyTwoBytesAndZerosAreNone() async throws {
+        let dir = scratch("finderinfo")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try LocalStore(directory: dir)
+        let name = FinderInfo.attribute
+        await #expect(throws: LocalStore.Failure.posix(ERANGE)) { try await store.setAttribute(name, of: "/a", to: Data(count: 31)) }
+        // Zeros where there is none: nothing to do, and no error.
+        try await store.setAttribute(name, of: "/a", to: Data(count: 32))
+        #expect(await store.attributeNames(of: "/a").isEmpty)
+        await #expect(throws: LocalStore.Failure.posix(ENOATTR)) {
+            try await store.setAttribute(name, of: "/a", to: Data(count: 32), replaceOnly: true)
+        }
+        let red = Data(count: 8) + Data([0, 0x0C]) + Data(count: 22)
+        try await store.setAttribute(name, of: "/a", to: red)
+        await #expect(throws: LocalStore.Failure.posix(EEXIST)) {
+            try await store.setAttribute(name, of: "/a", to: Data(count: 32), createOnly: true)
+        }
+        // The label taken off: zeros, and so none.
+        try await store.setAttribute(name, of: "/a", to: Data(count: 32))
+        await #expect(throws: LocalStore.Failure.posix(ENOATTR)) { try await store.attribute(name, of: "/a") }
+    }
+
+    /// Finder sets what is already there as it copies: no line in the log.
+    @Test func theSameValueAgainWritesNothing() async throws {
+        let dir = scratch("same")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try LocalStore(directory: dir)
+        try await store.setAttribute("com.apple.provenance", of: "/a", to: Data([1, 2]))
+        let writes = await store.disk
+        try await store.setAttribute("com.apple.provenance", of: "/a", to: Data([1, 2]))
+        #expect(await store.disk == writes)
+        try await store.setAttribute("com.apple.provenance", of: "/a", to: Data([1, 3]))
+        #expect(await store.disk.appends == writes.appends + 1)
     }
 }
 
@@ -194,7 +312,7 @@ private func scratch(_ name: String) -> URL {
 
         // Bytes nothing points at went as their entries did.
         let blobs = try FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("blobs").path)
-        #expect(blobs.count == 6, "scratch, ._Take 1.mov, .DS_Store 2, the fork, the icon and ._.")
+        #expect(blobs.count == 5, "scratch, ._Take 1.mov, .DS_Store 2, the fork and the icon (its flag is in the index)")
     }
 
     /// A crash as a line was being written leaves half a line: it says
@@ -301,6 +419,27 @@ private func scratch(_ name: String) -> URL {
         #expect(await again.exists("/Selects/.DS_Store"))
         #expect(await !again.exists("/Footage/.DS_Store"))
         #expect(try logs(in: dir).isEmpty)
+    }
+
+    /// An index from before attributes were kept by key(_:): its paths are
+    /// made keys as it opens, two that are one item merged — the one
+    /// already kept by its key as the newer — and once only.
+    @Test func attributesFromBeforeKeysAreKeptByKeyOnce() async throws {
+        let dir = scratch("keys")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let blobs = dir.appendingPathComponent("blobs")
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 5000).write(to: blobs.appendingPathComponent("FORK"))
+        let json = #"{"generation":"G1","files":{},"attributes":{"/Day 1/Take.mov":{"a":{"inline":"AQ=="},"com.apple.ResourceFork":{"blob":"FORK"}},"/day 1/take.mov":{"com.apple.ResourceFork":{"inline":"Ag=="}}}}"#
+        try Data(json.utf8).write(to: dir.appendingPathComponent(LocalStore.indexFile))
+
+        let store = try LocalStore(directory: dir)
+        #expect(await store.attributeNames(of: "/DAY 1/TAKE.MOV") == ["a", "com.apple.ResourceFork"])
+        #expect(try await store.attribute("com.apple.ResourceFork", of: "/Day 1/Take.mov") == Data([2]))
+        #expect(!FileManager.default.fileExists(atPath: blobs.appendingPathComponent("FORK").path), "the one not kept goes")
+        let again = try LocalStore(directory: dir)
+        #expect(await again.disk.snapshots == 0, "nothing more to do")
+        #expect(try await again.attribute("a", of: "/day 1/take.mov") == Data([1]))
     }
 
     /// index.json from before the log (every build until this one) opens as

@@ -250,6 +250,9 @@ public actor DriveEngine {
             return Self.public(node)
         }
         guard !readOnly, !dir.readOnly else { throw VolumeError.posix(EACCES) }
+        // A new item has no attributes, nor anything in it, whatever an item
+        // gone from this path left (deleted on the web, which the store does
+        // not hear of).
         if isDirectory {
             // Here at once, and on the server before long (startMaking).
             // Empty, as only this Mac has it: not listed until it is old.
@@ -260,6 +263,7 @@ public actor DriveEngine {
             nodes[node.id] = node
             noteMade(node, in: dir)
             startMaking(node.id)
+            await local.removeAttributes(under: path)
             return Self.public(node)
         }
         let node = insert(name: name, parent: dir.id, isDirectory: false, size: 0, modified: now(),
@@ -272,6 +276,7 @@ public actor DriveEngine {
         // nothing has come for it for a while (heldEmpty).
         writing[node.id] = Writing(dirty: true)
         noteMade(node, in: dir)
+        await local.removeAttributes(under: path)
         return Self.public(node)
     }
 

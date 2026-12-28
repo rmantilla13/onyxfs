@@ -1054,6 +1054,9 @@ private func makeEngine(_ bridge: FakeBridge, holdEmptyFor: TimeInterval = Drive
                              local: try LocalStore(directory: root.appendingPathComponent("local")))
         let again = try await engine.lookup(".DS_Store", in: DriveEngine.rootID)
         #expect(String(decoding: try await engine.read(again.id, at: 0, count: 10), as: UTF8.self) == "view")
+        // Not an AppleDouble file, so not taken for one: a file as it was.
+        let kept = try await engine.lookup("._Take.mov", in: DriveEngine.rootID)
+        #expect(try await engine.read(kept.id, at: 0, count: 10) == Data([1, 2]))
     }
 
     /// Opening a zip in Finder: Archive Utility unpacks it in .TemporaryItems,
@@ -1550,6 +1553,68 @@ private func makeEngine(_ bridge: FakeBridge, holdEmptyFor: TimeInterval = Drive
         _ = try await engine.rename(a.id, from: DriveEngine.rootID, name: "a.mov", to: DriveEngine.rootID, newName: "b.mov", replacing: nil)
         #expect(try await engine.xattr(named: "com.apple.metadata:_kMDItemUserTags", of: a.id) == Data("Red".utf8))
         #expect(try await engine.xattrNames(of: a.id) == ["com.apple.metadata:_kMDItemUserTags"])
+        // The root's are the root's: Finder info, where the kernel looks for a disk's icon flag.
+        try await engine.setXattr(named: FinderInfo.attribute, of: DriveEngine.rootID,
+                                  to: FinderInfo.setting(FinderInfo.hasCustomIcon, in: nil), createOnly: false, replaceOnly: false)
+        #expect(try await engine.xattrNames(of: DriveEngine.rootID) == [FinderInfo.attribute])
+        await #expect(throws: VolumeError.posix(ENOATTR)) { try await engine.xattr(named: "com.apple.quarantine", of: a.id) }
+    }
+
+    /// A new item starts with none, whatever an item deleted on the web —
+    /// which the store does not hear of — left at its path; a new folder,
+    /// none for anything in it either.
+    @Test func aNewItemHasNoAttributesWhateverWasThereBefore() async throws {
+        let bridge = FakeBridge()
+        await bridge.addFolder("/Footage")
+        await bridge.addFile("/Footage/a.mov", Data([1]))
+        await bridge.addFile("/b.mov", Data([2]))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("engine-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        func mount() async throws -> DriveEngine {
+            DriveEngine(bridge: bridge, volume: try await bridge.volume(),
+                        staging: try StagingArea(directory: root.appendingPathComponent("staging")),
+                        local: try LocalStore(directory: root.appendingPathComponent("local")))
+        }
+        var engine = try await mount()
+        let footage = try await engine.lookup("Footage", in: DriveEngine.rootID)
+        let a = try await engine.lookup("a.mov", in: footage.id)
+        let b = try await engine.lookup("b.mov", in: DriveEngine.rootID)
+        for id in [footage.id, a.id, b.id] {
+            try await engine.setXattr(named: "com.apple.quarantine", of: id, to: Data("q".utf8), createOnly: false, replaceOnly: false)
+        }
+        // Deleted on the web while the drive was ejected, then made again here.
+        for path in ["/Footage/a.mov", "/Footage", "/b.mov"] { try await bridge.delete(path) }
+        engine = try await mount()
+        let folder = try await engine.create("Footage", in: DriveEngine.rootID, isDirectory: true)
+        #expect(try await engine.xattrNames(of: folder.id).isEmpty)
+        let file = try await engine.create("b.mov", in: DriveEngine.rootID, isDirectory: false)
+        #expect(try await engine.xattrNames(of: file.id).isEmpty)
+        let store = try LocalStore(directory: root.appendingPathComponent("local"))
+        #expect(await store.attributeNames(of: "/Footage/a.mov").isEmpty, "nor anything in the new folder")
+    }
+
+    /// As an older onyxfs left them: the kernel's `._` file beside a file,
+    /// kept on this Mac. Mounted now, it is the file's own attributes.
+    @Test func anOlderOnyxsDoubleFilesAreTheirFilesAttributes() async throws {
+        let bridge = FakeBridge()
+        await bridge.addFile("/tagged.txt", Data("hello".utf8))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("engine-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        func mount() async throws -> DriveEngine {
+            DriveEngine(bridge: bridge, volume: try await bridge.volume(),
+                        staging: try StagingArea(directory: root.appendingPathComponent("staging")),
+                        local: try LocalStore(directory: root.appendingPathComponent("local")))
+        }
+        var engine = try await mount()
+        let double = try await engine.create("._tagged.txt", in: DriveEngine.rootID, isDirectory: false)
+        _ = try await engine.write(double.id, at: 0, data: KernelWritten.tagged)
+        engine = try await mount()
+        await #expect(throws: VolumeError.posix(ENOENT)) { try await engine.lookup("._tagged.txt", in: DriveEngine.rootID) }
+        let file = try await engine.lookup("tagged.txt", in: DriveEngine.rootID)
+        #expect(try await engine.xattr(named: "com.apple.metadata:_kMDItemUserTags", of: file.id) == KernelWritten.tags)
+        #expect(try await engine.xattr(named: "com.apple.quarantine", of: file.id) == KernelWritten.quarantine)
+        #expect(FinderInfo.flags(of: try await engine.xattr(named: FinderInfo.attribute, of: file.id)) == 0x000C)
+        #expect(await bridge.calls.filter { $0.contains("._") }.isEmpty, "none of it reached the server")
     }
 
     @Test func aViewersDriveRefusesChangesButKeepsFindersOwnFiles() async throws {

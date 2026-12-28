@@ -74,7 +74,8 @@ final class OnyxVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperations,
     var maximumNameLength: Int { 255 }
     var restrictsOwnershipChanges: Bool { true }
     var truncatesLongNames: Bool { false }
-    var maximumXattrSize: Int { 128 * 1024 }
+    /// As large as the engine keeps one (a larger one is E2BIG).
+    var maximumXattrSize: Int { LocalStore.maximumAttributeSize }
     var maximumFileSize: UInt64 { UInt64(Int64.max) }
 
     // MARK: - Life
@@ -369,9 +370,14 @@ final class OnyxVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperations,
 
     // MARK: - Extended attributes (this Mac's only)
 
-    var xattrOperationsInhibited: Bool { false }
+    // Every attribute of every item is the engine's: Finder info, tags,
+    // quarantine, resource forks. There is deliberately no
+    // supportedXattrNames(for:). A volume that has it keeps only the names
+    // it lists ("limited" support), and FSKit leaves every other name to the
+    // kernel, which keeps it in a `._` file beside the item (AppleDouble):
+    // with the empty list an older onyxfs gave, all of them. Missing is ENOATTR.
 
-    func supportedXattrNames(for item: FSItem) -> [FSFileName] { [] }
+    var xattrOperationsInhibited: Bool { false }
 
     func xattr(named name: FSFileName, of item: FSItem, context: FSContext) async throws -> FSGetXattrResult {
         let id = Self.id(item)
@@ -384,8 +390,9 @@ final class OnyxVolume: FSVolume, FSVolume.Handler, FSVolume.PathConfOperations,
                   context: FSContext) async throws -> FSSetXattrResult {
         let id = Self.id(item)
         try await Self.mapped {
+            // Nil only deletes: set to nothing, it is an attribute of no bytes.
             try await self.engine.setXattr(named: Self.string(name), of: id,
-                                           to: policy == .delete ? nil : value,
+                                           to: policy == .delete ? nil : value ?? Data(),
                                            createOnly: policy == .mustCreate, replaceOnly: policy == .mustReplace)
         }
         guard let result = FSSetXattrResult(freeSpace: nil) else { throw Self.posix(EIO) }
